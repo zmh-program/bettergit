@@ -8,6 +8,8 @@ final class Canvas: NSView {
         var block: String?
         var line: Int?
         var offset: CGFloat = 0
+        // Where the view was when this was its position.
+        var top: CGFloat?
     }
 
     struct Fragment {
@@ -26,7 +28,11 @@ final class Canvas: NSView {
     private(set) var tops: [CGFloat] = [0]
     private var sieve = Sieve()
     private var quiet: Set<BetterGitCore.Category> = []
-    private var notes: [String: Insight.Note] = [:]
+    private(set) var notes: [String: Insight.Note] = [:]
+    // Notes that came while the code was shown and were not in sight yet.
+    private var arrivals: Set<NoteID> = []
+    // What was last said about all notes at once. Those that are still to come follow it.
+    private var foldsNotes = false
     private var covers: [String: Host] = [:]
     private var isPastTitle = false
     private var headers: [String: FileHeader] = [:]
@@ -46,6 +52,8 @@ final class Canvas: NSView {
     var viewed: Viewed?
     private var glide: Spring?
     private var glided: CGFloat = 0
+    // The place a glide ends at, which stays the same one while the code around it grows.
+    private var goal = Position()
     private lazy var ticker = Ticker(self) { [weak self] in self?.glide(by: $0) ?? false }
     var fragments: [FragmentKey: [Fragment]] = [:]
     var mixed: Ink?
@@ -103,10 +111,12 @@ final class Canvas: NSView {
             positions[current.reading] = position()
             current.suspend()
         }
+        glide = nil
         endSelectionDrag()
         self.book = book
         selection = nil
         clearReviewLocation()
+        arrivals = []
         hoveredGap = nil
         hoveredDigest = nil
         toolTip = nil
@@ -150,10 +160,7 @@ final class Canvas: NSView {
             if newQuiet { arrange() }
             return
         }
-        if newNotes {
-            clearReviewLocation()
-            self.notes = notes
-        }
+        if newNotes { receive(notes) }
         if isStyled || isFiltered { endSelectionDrag() }
         holdMatch()
         var place = position()
@@ -261,6 +268,28 @@ final class Canvas: NSView {
         }
     }
 
+    // Agent writes its notes one after another. Where the reader was taken stays marked for as long as its note is
+    // there, whatever else comes in around it.
+    private func receive(_ notes: [String: Insight.Note]) {
+        func ids(_ notes: [String: Insight.Note]) -> Set<NoteID> {
+            Set(notes.flatMap { block, note in note.segments.map { NoteID(block: block, place: $0.place) } })
+        }
+        let present = ids(notes)
+        arrivals = arrivals.union(present.subtracting(ids(self.notes))).intersection(present)
+        self.notes = notes
+        if let (block, segment) = pendingSegment, !present.contains(NoteID(block: block, place: segment.place)) {
+            pendingSegment = nil
+        }
+        if let note = reviewLocation?.note, !present.contains(note) { reviewLocation = nil }
+    }
+
+    // Says it of all notes, and of those that are still to come.
+    func foldNotes(_ isFolded: Bool, keeping place: Position) {
+        foldsNotes = isFolded
+        for block in blocks { block.settleNotes() }
+        relayout(keeping: place)
+    }
+
     // What is selected or pointed at is known by its place among the lines. In another version of the file that place
     // holds other lines, or none at all.
     private func release(_ blocks: [Block]) {
@@ -301,6 +330,7 @@ final class Canvas: NSView {
         }
         // Whoever scrolls on has let go of the match.
         if held?.top != visible.minY { held = nil }
+        let isOnItsWay = glide != nil && place.top == visible.minY
         var y: CGFloat = 0
         tops = []
         tops.reserveCapacity(blocks.count + 1)
@@ -311,6 +341,7 @@ final class Canvas: NSView {
         var isLeftRough = false
         for (index, block) in blocks.enumerated() {
             tops.append(y)
+            block.foldsNotes = foldsNotes
             block.annotate(notes[block.id])
             let isExact = index >= first && ahead > 0
             if !isExact, block.isStale(metrics) { isLeftRough = true }
@@ -326,7 +357,7 @@ final class Canvas: NSView {
         if y > viewport, let last = blocks.indices.last { y = max(y + 40, tops[last] + viewport) }
         setFrameSize(NSSize(width: metrics.width, height: max(y, viewport)))
         needsDisplay = true
-        scroll(toY: self.y(of: place))
+        if isOnItsWay { glideOn(from: place) } else { scroll(toY: self.y(of: place)) }
         held?.top = visible.minY
         matchTop = topOfMatch()
         arrange()
@@ -354,7 +385,12 @@ final class Canvas: NSView {
 
     func position() -> Position {
         guard metrics.width > 0 else { return pending }
-        let top = visible.minY
+        var place = position(at: visible.minY)
+        place.top = visible.minY
+        return place
+    }
+
+    private func position(at top: CGFloat) -> Position {
         guard !blocks.isEmpty, top >= 0 else { return Position(offset: top) }
         let index = block(at: top)
         let block = blocks[index]
@@ -405,7 +441,7 @@ final class Canvas: NSView {
     // a row add up. Scrolling by hand or a jump ends it.
     func scroll(toY y: CGFloat, isAnimated: Bool = false) {
         guard let clip = enclosingScrollView?.contentView else { return }
-        let target = max(0, min(y, frame.height - clip.bounds.height))
+        let target = reachable(y)
         guard isAnimated, !Motion.isReduced else {
             glide = nil
             return move(to: target)
@@ -413,8 +449,22 @@ final class Canvas: NSView {
         var spring = glide ?? Spring(value: clip.bounds.minY, target: target, response: 0.24)
         spring.target = target
         glide = spring
+        goal = position(at: target)
         glided = clip.bounds.minY
         ticker.start()
+    }
+
+    private func reachable(_ y: CGFloat) -> CGFloat { max(0, min(y, frame.height - visible.height)) }
+
+    // What arrives while the code is on its way can move the place it is headed for, but does not stop it.
+    private func glideOn(from place: Position) {
+        guard var spring = glide, let top = place.top, let clip = enclosingScrollView?.contentView else { return }
+        let y = reachable(self.y(of: place))
+        spring.value += y - top
+        spring.target = reachable(self.y(of: goal))
+        glide = spring
+        move(to: y)
+        glided = clip.bounds.minY
     }
 
     private func move(to y: CGFloat) {
@@ -571,8 +621,8 @@ final class Canvas: NSView {
                 if case .annotation(let item) = slot.item {
                     let segment = block.annotations[item].segment
                     let key = AnnotationKey(
-                        block: ObjectIdentifier(block), segment: segment,
-                        folded: block.folds.contains(segment), size: metrics.style.size)
+                        block: ObjectIdentifier(block), segment: segment, folded: block.isFolded(segment),
+                        size: metrics.style.size, reach: reach(from: segment, in: index))
                     visibleNotes.insert(key)
                     let host = annotationHosts[key] ?? makeAnnotation(key, in: block)
                     annotationHosts[key] = host
@@ -613,14 +663,19 @@ final class Canvas: NSView {
     }
 
     private func makeAnnotation(_ key: AnnotationKey, in block: Block) -> Host {
-        let content = InlineReview(key: key) { [weak self, weak block] in
+        let isNew = arrivals.remove(NoteID(block: block.id, place: key.segment.place)) != nil
+        let content = InlineReview(key: key, path: block.path, isNew: isNew) { [weak self, weak block] isWide in
             guard let self, let block else { return }
+            if isWide { return foldNotes(!key.folded, around: key.segment, in: block) }
             let place = position()
             block.foldAnnotation(key.segment, folded: !key.folded)
             relayout(keeping: place)
         } locate: { [weak self, weak block] in
             guard let self, let block else { return }
             follow(key.segment, in: block.id)
+        } follow: { [weak self, weak block] in
+            guard let self, let block else { return }
+            follow(linkOf: key.segment, in: block)
         }
         let host = Host(AnyView(content)) { _ in }
         addSubview(host.view, positioned: .below, relativeTo: nil)

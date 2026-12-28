@@ -38,9 +38,11 @@ final class Block: Identifiable {
     private(set) var revealed = IndexSet()
     private var segments: [ReviewSegment] = []
     private(set) var annotations: [InlineAnnotation] = []
-    private(set) var folds: Set<ReviewSegment> = []
+    // Whether a note is folded that was neither folded nor opened by hand, and those that were.
+    var foldsNotes = false { didSet { if foldsNotes != oldValue { refoldNotes() } } }
+    private var noteChoices: [ReviewSegment.Place: Bool] = [:]
     private var annotationAnchors: [Int: [Int]] = [:]
-    private var annotationHeights: [ReviewSegment: CGFloat] = [:]
+    private var annotationHeights: [ReviewSegment.Place: CGFloat] = [:]
     private(set) var threadHeights: [String: CGFloat] = [:]
     var isCollapsed = false
     // Opened by hand, so it stays open although it was viewed.
@@ -171,6 +173,7 @@ final class Block: Identifiable {
         self.content = content
         revealed = []
         choices = [:]
+        annotationHeights = [:]
         anchorAnnotations()
         anchor()
     }
@@ -179,7 +182,6 @@ final class Block: Identifiable {
         let incoming = note?.path == path ? note?.segments ?? [] : []
         guard segments != incoming else { return }
         segments = incoming
-        folds.formIntersection(incoming)
         anchorAnnotations()
     }
 
@@ -188,7 +190,6 @@ final class Block: Identifiable {
         tallied = nil
         resheet()
         annotationAnchors = [:]
-        annotationHeights = [:]
         annotations = []
         guard let diff else { return }
         for segment in segments {
@@ -198,17 +199,38 @@ final class Block: Identifiable {
         }
     }
 
+    // The notes in the order they are read. Until the lines are there to place them on, it is that of their numbers.
+    var notes: [ReviewSegment] {
+        guard diff != nil else { return segments.sorted { $0.endLine < $1.endLine } }
+        return annotationAnchors.keys.sorted().flatMap { annotationAnchors[$0] ?? [] }.map { annotations[$0].segment }
+    }
+
+    func isFolded(_ note: ReviewSegment) -> Bool { noteChoices[note.place] ?? foldsNotes }
+
     func foldAnnotation(_ mark: ReviewSegment, folded: Bool) {
-        guard segments.contains(mark), folds.contains(mark) != folded else { return }
-        if folded { folds.insert(mark) } else { folds.remove(mark) }
-        annotationHeights[mark] = nil
+        guard isFolded(mark) != folded, segments.contains(where: { $0.place == mark.place }) else { return }
+        noteChoices[mark.place] = folded
+        annotationHeights[mark.place] = nil
+        layout = nil
+        resheet()
+    }
+
+    // Leaves it to what was said about all notes again which of them are folded.
+    func settleNotes() {
+        guard !noteChoices.isEmpty else { return }
+        noteChoices = [:]
+        refoldNotes()
+    }
+
+    private func refoldNotes() {
+        annotationHeights = [:]
         layout = nil
         resheet()
     }
 
     func measureAnnotation(_ mark: ReviewSegment, height: CGFloat) -> Bool {
-        guard abs((annotationHeights[mark] ?? 0) - height) > 0.5 else { return false }
-        annotationHeights[mark] = height
+        guard abs((annotationHeights[mark.place] ?? 0) - height) > 0.5 else { return false }
+        annotationHeights[mark.place] = height
         layout = nil
         resheet()
         return true
@@ -353,7 +375,7 @@ final class Block: Identifiable {
 
     private func height(ofAnnotation index: Int) -> CGFloat {
         let segment = annotations[index].segment
-        return annotationHeights[segment] ?? (folds.contains(segment) ? 38 : 96)
+        return annotationHeights[segment.place] ?? (isFolded(segment) ? 38 : 96)
     }
 
     // Comments and notes point at lines of the source. Here they stand under what those lines became.

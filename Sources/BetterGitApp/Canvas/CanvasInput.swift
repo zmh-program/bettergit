@@ -10,7 +10,7 @@ extension Canvas {
         case other
     }
 
-    enum Step { case chapter, file, edit, thread, match }
+    enum Step { case chapter, file, edit, thread, note, match }
 
     private static let lead: CGFloat = 88
 
@@ -529,6 +529,7 @@ extension Canvas {
 
     func step(_ step: Step, _ direction: Int) {
         if step == .match { return stepMatch(direction) }
+        if step == .note { return stepNote(direction) }
         if step == .file || step == .chapter {
             // A part comes up with its title, which its first file stands right under.
             let starts = blocks.indices.filter { index in

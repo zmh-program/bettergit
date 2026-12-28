@@ -14,6 +14,7 @@ struct BetterGitApp: App {
         WindowGroup {
             Shell(library: library, preferences: preferences)
                 .onChange(of: preferences.language) { library.warmLanguageChanged(preferences.language) }
+                .onChange(of: preferences.profile, initial: true) { library.insights.configure(preferences.profile) }
                 .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in
                     library.stopAutoWarm()
                 }
@@ -21,5 +22,6 @@ struct BetterGitApp: App {
         .defaultSize(width: 1500, height: 940)
         .windowStyle(.hiddenTitleBar)
         .commands { ReaderCommands(preferences: preferences) }
+        Settings { AgentSettings(preferences: preferences) }
     }
 }

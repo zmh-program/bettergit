@@ -323,7 +323,7 @@ private struct CommitList: View {
             truncation: .middle, isStruck: change?.kind == .deleted, icon: icon, trailing: marks,
             help: ([block.path, icon?.label, verdict].compactMap { $0 }
                 + (threads > 0 ? [Subject.count(threads, "open thread")] : [])
-                + (note.map { [$0.comment] } ?? [])).joined(separator: "\n")
+                + (note.map { [NoteText.opening(of: $0.comment)] } ?? [])).joined(separator: "\n")
         )
     }
 }

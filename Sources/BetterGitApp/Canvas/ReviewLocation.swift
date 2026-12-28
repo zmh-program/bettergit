@@ -1,12 +1,34 @@
 import AppKit
 import BetterGitCore
 
+extension ReviewSegment {
+    // What a note is about. It stays the same note when Agent rewords it or connects it to another one.
+    struct Place: Hashable {
+        let side: Side
+        let line: Int
+        let quote: String
+    }
+
+    var place: Place { Place(side: side, line: line, quote: quote) }
+}
+
+extension ReviewLink {
+    var place: ReviewSegment.Place { .init(side: side, line: line, quote: quote) }
+}
+
+struct NoteID: Hashable {
+    let block: String
+    let place: ReviewSegment.Place
+}
+
 struct ReviewLocation {
     let diff: Int
     let first: Int
     let last: Int
     let side: Side
     let ranges: [Int: Range<Int>]
+    // The note that led here. Code that moved leads here as well, without one.
+    var note: NoteID?
 }
 
 extension Diff {
@@ -38,36 +60,5 @@ extension Diff {
             }
         }
         return nil
-    }
-}
-
-extension Canvas {
-    func follow(_ segment: ReviewSegment, in id: String) {
-        guard let block = blocks.first(where: { $0.id == id }) else { return }
-        block.foldAnnotation(segment, folded: false)
-        block.isHeld = true
-        block.isCollapsed = false
-        if block.isRendered { block.turn() }
-        relayout(keeping: position())
-        show(block: id)
-        pendingSegment = (id, segment)
-        resolveSegment()
-    }
-
-    func resolveSegment() {
-        guard let (id, segment) = pendingSegment,
-            let index = blocks.firstIndex(where: { $0.id == id })
-        else { return }
-        let block = blocks[index]
-        guard !block.isPending else { return }
-        pendingSegment = nil
-        guard let diff = block.diff, let target = diff.location(of: segment) else { return }
-        block.uncover(target.first..<(target.last + 1))
-        relayout(keeping: position())
-        guard let layout = block.layout(metrics), let row = layout.row(of: target.first) else { return }
-        let wrap = pieces(diff, target.first).lastIndex { $0.start <= segment.start } ?? 0
-        reviewLocation = target
-        scroll(toY: tops[index] + layout.top(of: row) + CGFloat(wrap) * metrics.lineHeight - 56)
-        needsDisplay = true
     }
 }

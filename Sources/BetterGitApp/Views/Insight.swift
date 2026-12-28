@@ -99,11 +99,20 @@ struct Asks: View {
     }
 }
 
+extension Guide {
+    // What to read first. Routine files are left to the outline, unless something is said in them.
+    static func agenda(of insight: Insight, in page: Page) -> [Insight.Note] {
+        sections(of: insight, in: page).flatMap(\.notes).filter { Tier($0) != .routine || !$0.segments.isEmpty }
+    }
+}
+
 struct GuideCard: View {
     @Environment(Browser.self) private var browser: Browser?
     @Environment(Preferences.self) private var preferences: Preferences?
     @Environment(Library.self) private var library: Library?
+    @State private var showsAll = false
     let page: Page
+    private static let limit = 6
 
     var body: some View {
         if let insights = library?.insights, let language = preferences?.language,
@@ -118,25 +127,15 @@ struct GuideCard: View {
                     HStack(spacing: 6) {
                         Spark()
                         Text("Guide").font(.system(size: 13, weight: .semibold)).foregroundStyle(Color.ink)
-                        Text(language.title).font(.system(size: 13)).foregroundStyle(Color.muted)
-                        if let answer, answer.partial {
-                            Text(
-                                answer.sampledFiles < answer.totalFiles
-                                    ? "·  \(answer.sampledFiles) of \(answer.totalFiles) files"
-                                    : "·  Excerpts"
-                            )
-                            .font(.system(size: 12.5)).foregroundStyle(Color.muted)
-                        }
+                        Text(origin(of: answer, isRunning: since != nil, in: language)).font(.system(size: 13))
+                            .monospacedDigit().foregroundStyle(Color.muted).lineLimit(1)
                         Spacer(minLength: 8)
                         if answer != nil, since == nil {
                             Button("Ask Again") { insights.ask(question, again: true) }.buttonStyle(.quiet)
                         }
                     }
                     if let since {
-                        Working(
-                            text: answer == nil ? "Agent is reading this change" : "Agent is reading it again",
-                            since: since
-                        ) { insights.stop(question.topic) }
+                        Working(text: "Agent is reading this change", since: since) { insights.stop(question.topic) }
                     }
                     if let failure {
                         Notice(text: failure, action: ("Try Again", { insights.ask(question, again: answer != nil) }))
@@ -151,34 +150,95 @@ struct GuideCard: View {
         }
     }
 
+    // The language, who wrote it, and how much of the change that rests on. While Agent works the last goes up.
+    private func origin(of answer: Insight?, isRunning: Bool, in language: InsightLanguage) -> String {
+        var facts = [language.title]
+        if let agent = isRunning ? preferences?.profile.agent : answer?.agent { facts.append(agent.title) }
+        if let answer, answer.partial {
+            facts.append(
+                answer.sampledFiles < answer.totalFiles
+                    ? "\(answer.sampledFiles) of \(answer.totalFiles) files" : "Excerpts")
+        }
+        return facts.joined(separator: " · ")
+    }
+
     @ViewBuilder private func content(_ answer: Insight) -> some View {
         if !answer.summary.isEmpty {
             MarkdownView(answer.summary).foregroundStyle(Color.ink).textSelection(.enabled)
         }
-        let notes = Guide.notes(of: answer, in: page)
-        let links = notes.filter { !$0.segments.isEmpty }
-        if !links.isEmpty {
-            Flow(spacing: 14, lineSpacing: 8) {
-                ForEach(links, id: \.path) { note in
-                    let id = "\(page.subject.id)\n\(note.path)"
-                    ForEach(note.segments, id: \.self) { mark in
-                        Button {
-                            browser?.canvas?.follow(mark, in: id)
-                        } label: {
-                            HStack(spacing: 5) {
-                                AttentionBell(tier: Tier(note))
-                                Text((note.path as NSString).lastPathComponent)
-                                    .lineLimit(1).truncationMode(.middle)
-                                Text(mark.reference).monospacedDigit().foregroundStyle(Color.muted)
-                                Image(systemName: "arrow.down.right").font(.system(size: 10))
-                            }
-                            .font(.system(size: 13, weight: .medium)).contentShape(.rect)
-                        }
-                        .buttonStyle(.plain).help("Go to \(note.path) · \(mark.reference)")
+        let notes = Guide.agenda(of: answer, in: page)
+        if !notes.isEmpty {
+            // One more line says no less than the button that would stand for it.
+            let isLong = notes.count > Self.limit + 1
+            let rows = isLong && !showsAll ? Array(notes.prefix(Self.limit)) : notes
+            let shown = Set(page.files(preferences?.sieve ?? Sieve()).map(\.path))
+            let width = GuideRow.width(of: rows)
+            VStack(alignment: .leading, spacing: 1) {
+                ForEach(rows, id: \.path) { note in
+                    GuideRow(note: note, width: width) {
+                        browser?.canvas?.openNotes(of: "\(page.subject.id)\n\(note.path)")
                     }
+                    .disabled(!shown.contains(note.path))
+                    .emerging()
+                }
+                if isLong {
+                    Button(showsAll ? "Show less" : "Show \(notes.count - Self.limit) more") { showsAll.toggle() }
+                        .buttonStyle(.quiet).padding(.leading, GuideRow.inset).padding(.top, 5)
                 }
             }
+            .padding(.horizontal, -GuideRow.inset)
         }
+    }
+}
+
+// A file to read, with the reason. It opens at the first thing that is said in it.
+private struct GuideRow: View {
+    static let inset: CGFloat = 8
+    private static let font = NSFont.systemFont(ofSize: 13, weight: .medium)
+
+    let note: Insight.Note
+    let width: CGFloat
+    let open: () -> Void
+    @State private var isHovered = false
+    @Environment(\.isEnabled) private var isEnabled
+
+    // The reasons start on one line, so they read down like the names do.
+    static func width(of notes: [Insight.Note]) -> CGFloat {
+        let widest = notes.map { (name(of: $0) as NSString).size(withAttributes: [.font: font]).width }.max() ?? 0
+        return min(widest.rounded(.up) + 1, 260)
+    }
+
+    private static func name(of note: Insight.Note) -> String { (note.path as NSString).lastPathComponent }
+
+    var body: some View {
+        Button(action: open) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                // Its middle is that of the capitals next to it.
+                AttentionBell(tier: Tier(note))
+                    .alignmentGuide(.firstTextBaseline) { [capitals = Self.font.capHeight] in
+                        ($0.height + capitals) / 2
+                    }
+                Text(verbatim: Self.name(of: note)).font(Font(Self.font)).foregroundStyle(Color.ink)
+                    .lineLimit(1).truncationMode(.middle).frame(width: width, alignment: .leading)
+                Text(verbatim: NoteText.opening(of: note.comment)).foregroundStyle(isHovered ? Color.ink : Color.muted)
+                    .lineLimit(2).lineSpacing(1).multilineTextAlignment(.leading)
+                    .fixedSize(horizontal: false, vertical: true).padding(.leading, 6)
+                Spacer(minLength: 0)
+                if !note.segments.isEmpty {
+                    Text(Subject.count(note.segments.count, "note")).monospacedDigit().foregroundStyle(Color.muted)
+                        .fixedSize()
+                }
+            }
+            .font(.system(size: 13))
+            .padding(.horizontal, Self.inset).padding(.vertical, 6)
+            .background(Color.primary.opacity(isHovered ? 0.05 : 0), in: .rect(cornerRadius: 6, style: .continuous))
+            .contentShape(.rect)
+        }
+        .buttonStyle(.plain)
+        .onHover { isHovered = $0 && isEnabled }
+        .animation(Motion.fade, value: isHovered)
+        .opacity(isEnabled ? 1 : 0.5)
+        .help(Text(verbatim: isEnabled ? "\(note.path)\n\(note.comment)" : "\(note.path) is hidden by your filters"))
     }
 }
 
@@ -315,9 +375,26 @@ struct InsightItems: View {
         }
         .keyboardShortcut(hasShortcuts ? KeyboardShortcut("t", modifiers: [.option, .command]) : nil)
         .disabled(prose == nil)
+        let hasNotes = browser?.book.map { insights?.notes(in: $0, language: preferences.language).isEmpty == false }
+        Button("Fold or Open All Notes") { browser?.canvas?.toggleNotes() }.disabled(hasNotes != true)
         Divider()
+        // While the settings are in front, they are the place to change this. What is typed there goes to the agent
+        // that is chosen there.
+        Group {
+            Picker("Agent", selection: Bindable(preferences).agent) {
+                ForEach(ReviewAgent.allCases.filter(\.canRun), id: \.self) { Text($0.title).tag($0) }
+            }
+            Picker("Effort", selection: Bindable(preferences).effort) {
+                ForEach(preferences.agent.effortChoices, id: \.value) { Text($0.title).tag($0.value) }
+            }
+        }
+        .disabled(browser == nil)
         Picker("Language", selection: Bindable(preferences).language) {
             ForEach(InsightLanguage.allCases, id: \.self) { Text($0.title).tag($0) }
+        }
+        if !hasShortcuts {
+            Divider()
+            SettingsLink { Text("Agent Settings…") }
         }
     }
 }

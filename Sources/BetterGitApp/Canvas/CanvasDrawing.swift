@@ -162,7 +162,7 @@ extension Canvas {
         let pieces = pieces(diff, index)
         if let tint { for mark in line.marks { fill(mark, tint.mark, pieces, origin) } }
         for note in block.annotations
-        where (side == nil || side == note.segment.side) && !block.folds.contains(note.segment) {
+        where (side == nil || side == note.segment.side) && !block.isFolded(note.segment) {
             if let range = note.location.ranges[index] {
                 fill(range, Theme.attention.withAlphaComponent(0.12), pieces, origin)
             }

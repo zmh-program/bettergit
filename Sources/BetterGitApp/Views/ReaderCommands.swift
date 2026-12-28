@@ -73,6 +73,10 @@ struct ReaderCommands: Commands {
             step("Previous Change", .edit, -1, .upArrow, [.control, .command])
             step("Next Comment", .thread, 1, .rightArrow, [.control, .command])
             step("Previous Comment", .thread, -1, .leftArrow, [.control, .command])
+            step("Next Agent Note", .note, 1, .rightArrow, [.option, .command])
+            step("Previous Agent Note", .note, -1, .leftArrow, [.option, .command])
+            Button("Connected Agent Note") { browser?.canvas?.followLink() }
+                .keyboardShortcut("l", modifiers: [.option, .command]).disabled(browser?.book == nil)
         }
         CommandMenu("Agent") { InsightItems(browser: browser, preferences: preferences) }
         CommandGroup(replacing: .help) {
@@ -93,6 +97,7 @@ extension Browser {
     static let keys: [(keys: String, title: String)] = [
         ("J  K", "Next or previous file"), ("⇧J  ⇧K", "Next or previous chapter"),
         ("N  P", "Next or previous change"), ("C  ⇧C", "Next or previous comment"),
+        ("A  ⇧A", "Next or previous Agent note"), ("L", "Go to the connected Agent note, and back"),
         ("]  [", "Next or previous item in the list"), ("}  {", "Next or previous commit of the pull request"),
         ("⌘ click  ⇧ click", "Read several items together"), ("E", "Combined, or each commit after another"),
         ("Space  ⇧Space", "Page down or up"), ("S", "Side by side"), ("X", "Hide files not counted"),
@@ -149,6 +154,8 @@ extension Browser {
             case "n": canvas.step(.edit, 1)
             case "p": canvas.step(.edit, -1)
             case "c": canvas.step(.thread, direction)
+            case "a": canvas.step(.note, direction)
+            case "l": canvas.followLink()
             case "v": canvas.toggleViewed()
             case "m": canvas.turnCurrent()
             case "i": canvas.toggleNearest()
@@ -162,11 +169,25 @@ extension Browser {
 
 struct KeyboardHelp: View {
     var body: some View {
-        Grid(alignment: .leading, horizontalSpacing: 28, verticalSpacing: 9) {
-            ForEach(Browser.keys, id: \.keys) { item in
-                GridRow {
-                    Text(item.keys).font(.system(size: 13, weight: .medium)).foregroundStyle(Color.ink)
-                    Text(item.title).font(.system(size: 13)).foregroundStyle(Color.muted)
+        // In a window too low for one column the keys stand in two.
+        ViewThatFits(in: .vertical) {
+            panel(columns: 1)
+            panel(columns: 2)
+        }
+        .padding(.bottom, 24)
+    }
+
+    private func panel(columns: Int) -> some View {
+        let count = (Browser.keys.count + columns - 1) / columns
+        return HStack(alignment: .top, spacing: 40) {
+            ForEach(0..<columns, id: \.self) { column in
+                Grid(alignment: .leading, horizontalSpacing: 28, verticalSpacing: 9) {
+                    ForEach(Browser.keys.dropFirst(column * count).prefix(count), id: \.keys) { item in
+                        GridRow {
+                            Text(item.keys).font(.system(size: 13, weight: .medium)).foregroundStyle(Color.ink)
+                            Text(item.title).font(.system(size: 13)).foregroundStyle(Color.muted)
+                        }
+                    }
                 }
             }
         }

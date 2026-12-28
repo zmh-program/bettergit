@@ -118,8 +118,8 @@ final class FileHeader: NSView {
         self.content = content
         needsDisplay = true
         if content.comment != old.comment || content.kind != old.kind {
-            toolTip = [content.kind.map { ReaderMark.change($0).label }, content.comment].compactMap { $0 }.joined(
-                separator: "\n")
+            toolTip = [content.kind.map { ReaderMark.change($0).label }, content.comment.map(NoteText.opening)]
+                .compactMap { $0 }.joined(separator: "\n")
         }
         var worded = (old, content)
         (worded.0.isPinned, worded.0.isCollapsed) = (false, false)
