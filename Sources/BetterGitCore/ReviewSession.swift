@@ -153,8 +153,8 @@ package enum ToolReview {
                 source text without diff prefixes, use one-based line numbers and left/right. Explain the mechanism, \
                 why it matters and a concrete edge case. Skip obvious code. Use connect with the two returned IDs \
                 for related locations such as creation and disposal. Do not repeat notes in the summary.
-                If there is a PR description in a different language, use translate with a faithful translation \
-                preserving identifiers and code. End with summarize describing the behavior and where to start \
+                If a PR description needs translation, use translate with a faithful translation preserving \
+                identifiers and code, omitting active links and HTML. End with summarize describing where to start \
                 review, mentioning any uncertainty. Report through tools as you go. No JSON in the final message.
                 """
             let watch = progress.map { callback in

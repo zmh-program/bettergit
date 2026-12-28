@@ -157,7 +157,9 @@ final class Browser {
         reviewObserver = DistributedNotificationCenter.default().publisher(for: InsightRequest.published)
             .receive(on: DispatchQueue.main)
             .sink { [weak self] notice in
-                guard let self, let token = notice.object as? String, let book else { return }
+                guard let self, let token = notice.object as? String else { return }
+                library.insights.invalidateExternal(token)
+                guard let book else { return }
                 for chapter in book.chapters {
                     guard let question = chapter.guide(in: preferences.language),
                         question.request.notificationID == token

@@ -1,8 +1,26 @@
 import Foundation
+import Synchronization
 import Testing
 
 @testable import BetterGitApp
 @testable import BetterGitCore
+
+@MainActor @Test func externalReviewReceivedWhileAwayIsReadOnReturn() async throws {
+    let value = Mutex("First")
+    var fixture = Fixture()
+    fixture.remembered = { _ in Insight(summary: value.withLock { $0 }) }
+    let page = try await Page.open(.pull(1), backend: fixture)
+    let question = try #require(page.guide(in: .english))
+    let token = try #require(question.request.notificationID)
+    let insights = Insights(backend: fixture)
+    insights.recall(question)
+    try await reach { insights.answer(to: question.topic)?.summary == "First" }
+    value.withLock { $0 = "Revised" }
+    insights.invalidateExternal(token)
+    insights.recall(question)
+    #expect(insights.answer(to: question.topic)?.summary == "First")
+    try await reach { insights.answer(to: question.topic)?.summary == "Revised" }
+}
 
 @MainActor @Test func agentSettingsRememberSeparateProfilesAndOneLanguage() async throws {
     try await withStore { store in

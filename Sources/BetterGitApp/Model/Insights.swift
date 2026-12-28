@@ -139,6 +139,8 @@ extension Page {
     @ObservationIgnored private var epoch = UUID()
     @ObservationIgnored private var generation = [Topic: UUID]()
     @ObservationIgnored private var saved = [Topic: Insight]()
+    @ObservationIgnored private var externalTopics = [String: Set<Topic>]()
+    @ObservationIgnored private var changed = Set<Topic>()
     private var answers: [Topic: Insight] = [:]
     private var running: [Topic: Date] = [:]
     private var failures: [Topic: String] = [:]
@@ -159,6 +161,8 @@ extension Page {
         tasks.removeAll()
         generation.removeAll()
         saved.removeAll()
+        externalTopics.removeAll()
+        changed.removeAll()
         answers.removeAll()
         running.removeAll()
         failures.removeAll()
@@ -188,11 +192,23 @@ extension Page {
         settled.contains(topic) && answers[topic] == nil && running[topic] == nil && failures[topic] == nil
     }
 
+    // A client may publish while another project is on screen. Keep only topic
+    // identifiers here so the corresponding large change sets can be released.
+    func invalidateExternal(_ id: String) {
+        if let topics = externalTopics[id] { changed.formUnion(topics) }
+    }
+
     // Safe to call while a view is drawn: nothing observed changes before the cache has answered.
     func recall(_ question: Question) {
         let topic = question.topic
         let request = selected(question)
-        guard recalled.insert(topic).inserted, answers[topic] == nil else { return }
+        if changed.remove(topic) != nil {
+            Task { await readWarmSnapshot(question) }
+            return
+        }
+        guard recalled.insert(topic).inserted else { return }
+        if let id = request.notificationID { externalTopics[id, default: []].insert(topic) }
+        guard answers[topic] == nil else { return }
         if profile == AgentProfile(), let revision = question.warmRevision {
             waitingForWarm[revision, default: []].insert(topic)
         }
@@ -218,6 +234,7 @@ extension Page {
 
     func readWarmSnapshot(_ question: Question) async {
         let topic = question.topic
+        changed.remove(topic)
         let token = epoch
         guard !isRunning(topic), let result = await lookup(selected(question)), !isRunning(topic), token == epoch else {
             return
@@ -230,7 +247,9 @@ extension Page {
     func ask(_ question: Question, again: Bool = false) {
         let topic = question.topic
         guard running[topic] == nil else { return }
-        recalled.insert(topic)
+        if recalled.insert(topic).inserted, let key = question.request.notificationID {
+            externalTopics[key, default: []].insert(topic)
+        }
         settled.insert(topic)
         running[topic] = .now
         failures[topic] = nil
