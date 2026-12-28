@@ -221,6 +221,7 @@ final class Library {
 
     func warmLanguageChanged(_ language: InsightLanguage) {
         guard warmLanguage != language else { return }
+        insights.stopOtherLanguages(keeping: language)
         warmLanguage = language
         syncAutoWarm()
     }

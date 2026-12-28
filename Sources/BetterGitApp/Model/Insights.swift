@@ -292,6 +292,10 @@ extension Page {
         answers[topic] = snapshot
     }
 
+    func stopOtherLanguages(keeping language: InsightLanguage) {
+        for topic in running.keys where topic.language != language { stop(topic) }
+    }
+
     func stop(_ topic: Topic) {
         guard generation.removeValue(forKey: topic) != nil else { return }
         answers[topic] = saved.removeValue(forKey: topic)

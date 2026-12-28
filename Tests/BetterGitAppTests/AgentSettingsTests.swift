@@ -99,3 +99,31 @@ import Testing
     #expect(insights.answer(to: question.topic)?.summary == "Saved")
     #expect(!insights.isRunning(question.topic))
 }
+
+@MainActor @Test func switchingOutputLanguageStopsOnlySupersededRequests() async throws {
+    try await withStore { store in
+        var fixture = Fixture()
+        fixture.answer = { input, _ in
+            await ToolReview.progress?(Insight(summary: input.language.rawValue))
+            try await Task.sleep(for: .seconds(5))
+            return Insight(summary: "Finished")
+        }
+        let library = Library(backend: fixture, store: store)
+        let insights = library.insights
+        let page = try await Page.open(.pull(1), backend: fixture)
+        let previous = try #require(page.guide(in: .simplifiedChinese))
+        let current = try #require(page.guide(in: .english))
+        insights.ask(previous)
+        insights.ask(current)
+        defer {
+            insights.stop(previous.topic)
+            insights.stop(current.topic)
+        }
+        try await reach { insights.answer(to: previous.topic) != nil && insights.answer(to: current.topic) != nil }
+        library.warmLanguageChanged(.english)
+        #expect(!insights.isRunning(previous.topic))
+        #expect(insights.answer(to: previous.topic) == nil)
+        #expect(insights.isRunning(current.topic))
+        #expect(insights.answer(to: current.topic)?.summary == "English")
+    }
+}
