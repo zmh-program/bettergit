@@ -135,6 +135,10 @@ extension Page {
 }
 
 @MainActor @Observable final class Insights {
+    private var profile = AgentProfile()
+    @ObservationIgnored private var epoch = UUID()
+    @ObservationIgnored private var generation = [Topic: UUID]()
+    @ObservationIgnored private var saved = [Topic: Insight]()
     private var answers: [Topic: Insight] = [:]
     private var running: [Topic: Date] = [:]
     private var failures: [Topic: String] = [:]
@@ -146,6 +150,34 @@ extension Page {
     @ObservationIgnored private let backend: any Backend
 
     init(backend: any Backend) { self.backend = backend }
+
+    func configure(_ profile: AgentProfile) {
+        guard self.profile != profile else { return }
+        self.profile = profile
+        epoch = UUID()
+        for task in tasks.values { task.cancel() }
+        tasks.removeAll()
+        generation.removeAll()
+        saved.removeAll()
+        answers.removeAll()
+        running.removeAll()
+        failures.removeAll()
+        settled.removeAll()
+        recalled.removeAll()
+        originals.removeAll()
+        waitingForWarm.removeAll()
+    }
+
+    private func selected(_ question: Question) -> InsightRequest {
+        var request = question.request
+        request.profile = profile
+        return request
+    }
+
+    private func lookup(_ request: InsightRequest) async -> Insight? {
+        if let reader = backend as? Reader { return await reader.visibleInsight(request) }
+        return await backend.cachedInsight(request)
+    }
 
     func answer(to topic: Topic) -> Insight? { answers[topic] }
     func since(_ topic: Topic) -> Date? { running[topic] }
@@ -159,12 +191,16 @@ extension Page {
     // Safe to call while a view is drawn: nothing observed changes before the cache has answered.
     func recall(_ question: Question) {
         let topic = question.topic
+        let request = selected(question)
         guard recalled.insert(topic).inserted, answers[topic] == nil else { return }
-        if let revision = question.warmRevision { waitingForWarm[revision, default: []].insert(topic) }
-        Task {
-            let saved = await backend.cachedInsight(question.request)
-            if let saved, answers[topic] == nil {
-                answers[topic] = saved
+        if profile == AgentProfile(), let revision = question.warmRevision {
+            waitingForWarm[revision, default: []].insert(topic)
+        }
+        Task { [epoch] in
+            let hit = await lookup(request)
+            guard epoch == self.epoch else { return }
+            if let hit, answers[topic] == nil, !isRunning(topic) {
+                answers[topic] = hit
                 if let revision = question.warmRevision { waitingForWarm[revision]?.remove(topic) }
             }
             settled.insert(topic)
@@ -182,7 +218,8 @@ extension Page {
 
     func readWarmSnapshot(_ question: Question) async {
         let topic = question.topic
-        guard !isRunning(topic), let result = await backend.cachedInsight(question.request), !isRunning(topic) else {
+        let token = epoch
+        guard !isRunning(topic), let result = await lookup(selected(question)), !isRunning(topic), token == epoch else {
             return
         }
         if answers[topic] != result { answers[topic] = result }
@@ -197,21 +234,48 @@ extension Page {
         settled.insert(topic)
         running[topic] = .now
         failures[topic] = nil
+        let request = selected(question)
+        let id = UUID()
+        generation[topic] = id
+        saved[topic] = answers[topic]
+        let receive: @Sendable (Insight) async -> Void = { [weak self] update in
+            await self?.preview(update, for: topic, id: id)
+        }
         tasks[topic] = Task {
             do {
-                let insight = try await backend.insight(question.request, refresh: again)
-                guard !Task.isCancelled else { return }
+                let insight = try await ToolReview.$progress.withValue(receive) {
+                    try await backend.insight(request, refresh: again)
+                }
+                guard !Task.isCancelled, generation[topic] == id else { return }
                 answers[topic] = insight
             } catch {
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled, generation[topic] == id else { return }
+                answers[topic] = saved[topic]
                 failures[topic] = error is CancellationError ? nil : error.localizedDescription
             }
+            saved[topic] = nil
+            generation[topic] = nil
             running[topic] = nil
             tasks[topic] = nil
         }
     }
 
+    private func preview(_ result: Insight, for topic: Topic, id: UUID) {
+        guard generation[topic] == id else { return }
+        var snapshot = result
+        if let previous = saved[topic] {
+            snapshot = Insight(
+                summary: result.summary.isEmpty ? previous.summary : result.summary,
+                translation: result.translation ?? previous.translation, notes: result.notes,
+                sampledFiles: result.sampledFiles, totalFiles: result.totalFiles, partial: result.partial)
+            snapshot.agent = result.agent
+        }
+        answers[topic] = snapshot
+    }
+
     func stop(_ topic: Topic) {
+        guard generation.removeValue(forKey: topic) != nil else { return }
+        answers[topic] = saved.removeValue(forKey: topic)
         tasks.removeValue(forKey: topic)?.cancel()
         running[topic] = nil
     }

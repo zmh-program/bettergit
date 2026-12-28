@@ -14,7 +14,8 @@ package enum InsightLanguage: String, CaseIterable, Codable, Sendable {
     case portuguese = "Portuguese"
 }
 
-package struct InsightRequest: Sendable {
+package struct InsightRequest: Sendable, Codable {
+    package var profile = AgentProfile()
     package enum Action: String, Codable, Sendable { case review, explain, translate }
 
     package let action: Action
@@ -62,6 +63,7 @@ package struct Insight: Sendable, Equatable, Codable {
     }
 
     package var usage: Usage?
+    package var agent: ReviewAgent?
     package let translation: String?
     package let summary: String
     package let notes: [Note]
@@ -97,22 +99,26 @@ extension Reader {
     }
 
     package func insight(_ request: InsightRequest, refresh: Bool = false) async throws -> Insight {
-        try await insight(request, refresh: refresh, ask: DSH.answer)
+        try await insight(request, refresh: refresh, ask: nil)
     }
 
     func insight(
-        _ request: InsightRequest, refresh: Bool, ask: @escaping @Sendable (String) async throws -> String
+        _ request: InsightRequest, refresh: Bool, ask: (@Sendable (String) async throws -> String)?
     ) async throws -> Insight {
         try Task.checkCancellation()
         let account = scope
         let key = try request.key(account: account)
         if !refresh, let result = cachedInsight(request) { return result }
         let result = try await analyses.value(key) {
-            try await InsightAnalysis.run(request, ask: ask)
+            if let ask { return try await InsightAnalysis.run(request, ask: ask) }
+            return try await ToolReview.run(request)
         }
         try Task.checkCancellation()
         guard scope == account else { throw CancellationError() }
-        store.put(key, result)
+        guard store.put(key, result) else { throw ReaderError("Could not save this answer.") }
+        if request.action == .review, let external = try? request.external().key(account: account) {
+            store.put("present/" + external, false)
+        }
         return result
     }
 }
@@ -129,11 +135,15 @@ extension InsightRequest {
         let shared = clone == nil ? sharedPull : nil
         let location = shared.map { "github.com/" + $0.slug.lowercased() } ?? clone?.path ?? repository
         let previousID = clone?.slug.flatMap { slug in pull.map { "\(slug)#\($0.number)" } }
-        let values: [String?] = [
+        var values: [String?] = [
             account, location, action.rawValue, language.rawValue, title, path, text, changes?.base, changes?.head,
             shared?.id.lowercased() ?? previousID ?? pull?.id, pull?.title, pull?.body, pull?.head, pull?.base,
             pull?.state,
         ]
+        // Preserve existing Flash snapshots and automatic warmups byte-for-byte.
+        if profile != AgentProfile() {
+            values += [profile.agent.rawValue, profile.model, profile.effort, profile.instructions]
+        }
         let bytes = try JSONEncoder().encode(values)
         let prefix = action == .review ? "insights/v2/" : "insights/v1/"
         return prefix + Data(SHA256.hash(data: bytes)).base64EncodedString()

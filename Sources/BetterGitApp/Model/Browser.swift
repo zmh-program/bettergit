@@ -1,5 +1,6 @@
 import AppKit
 import BetterGitCore
+import Combine
 import Observation
 import SwiftUI
 
@@ -114,6 +115,7 @@ final class Browser {
     @ObservationIgnored private var tasks: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var hasMore: Set<String> = []
     @ObservationIgnored private var counted: Set<Repository> = []
+    @ObservationIgnored private var reviewObserver: AnyCancellable?
 
     init(library: Library, preferences: Preferences) {
         self.library = library
@@ -152,6 +154,17 @@ final class Browser {
             isFinal: { _ in true }, isRevision: { $0.item == $1.item },
             fetch: { try await Book.open($0, backend: backend, shelf: shelf) })
         library.reach.whenWorthAsking { [weak self] in self?.recover() }
+        reviewObserver = DistributedNotificationCenter.default().publisher(for: InsightRequest.published)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] notice in
+                guard let self, let token = notice.object as? String, let book else { return }
+                for chapter in book.chapters {
+                    guard let question = chapter.guide(in: preferences.language),
+                        question.request.notificationID == token
+                    else { continue }
+                    Task { await library.insights.readWarmSnapshot(question) }
+                }
+            }
     }
 
     var listKey: String { memoryKey + (section == .commits && repo != nil ? repo.map(ref) ?? "" : "") }

@@ -4,6 +4,7 @@ package struct WarmCommand {
     private let directory: URL
     package let numbers: [Int]
     package let language: InsightLanguage?
+    package let profile: AgentProfile?
     package let json, refresh: Bool
 
     package init?(_ arguments: [String], cwd: URL = URL.currentDirectory()) throws {
@@ -15,6 +16,7 @@ package struct WarmCommand {
         var flags = Set<String>()
         var numbers = [String]()
         var language: InsightLanguage?
+        var options: [String: String] = [:]
         while let arg = args.popFirst() {
             if !arg.hasPrefix("-") {
                 numbers.append(arg)
@@ -23,6 +25,9 @@ package struct WarmCommand {
             guard flags.insert(arg).inserted else { throw usage }
             switch arg {
             case "--json", "--refresh": continue
+            case "--agent", "--model", "--effort":
+                guard let value = args.popFirst(), !value.hasPrefix("-"), !value.isEmpty else { throw usage }
+                options[arg] = value
             case "--language":
                 guard let code = args.popFirst() else { throw usage }
                 language =
@@ -46,6 +51,20 @@ package struct WarmCommand {
         let command = try ReaderCommand(Array(arguments.prefix(prefix)) + ["pr"] + numbers, cwd: cwd)
         guard case .pulls(let ids) = command.target else { throw usage }
         self.numbers = ids
+        if options.isEmpty {
+            profile = nil
+        } else {
+            let name = options["--agent"] ?? "deepseek"
+            guard let agent = ReviewAgent.allCases.first(where: { $0.rawValue.lowercased() == name.lowercased() }),
+                agent.canRun
+            else { throw ReaderError("Choose deepseek, codex or claude.") }
+            var selected = AgentProfile.saved(
+                in: UserDefaults(suiteName: "local.bettergit.app") ?? .standard, agent: agent)
+            if let model = options["--model"] { selected.model = model }
+            if let effort = options["--effort"] { selected.effort = effort }
+            try selected.validate()
+            profile = selected
+        }
         self.language = language
         directory = command.directory
         json = flags.contains("--json")
@@ -58,6 +77,7 @@ package struct WarmCommand {
 }
 
 package struct WarmPlan: Sendable {
+    fileprivate var useTools = false
     package let pull: PullRequest
     package let request: InsightRequest
     package let cached: Insight?
@@ -79,9 +99,15 @@ extension Reader {
     }
 
     package func prepareWarm(
-        _ repo: Repository, number: Int, language: InsightLanguage = .simplifiedChinese
+        _ repo: Repository, number: Int, language: InsightLanguage = .simplifiedChinese, profile: AgentProfile? = nil
     ) async throws -> WarmPlan {
-        try await prepareWarm(repo, number: number, language: language, fetch: Self.latest)
+        let plan = try await prepareWarm(repo, number: number, language: language, fetch: Self.latest)
+        guard let profile else { return plan }
+        try profile.validate()
+        var input = plan.request
+        input.profile = profile
+        return WarmPlan(
+            useTools: true, pull: plan.pull, request: input, cached: cachedInsight(input), account: plan.account)
     }
 
     func prepareWarm(
@@ -157,7 +183,10 @@ extension Reader {
         if let existing {
             answer = existing
         } else {
-            answer = try await analyses.value(key) { try await InsightAnalysis.run(plan.request, ask: ask) }
+            answer = try await analyses.value(key) {
+                if plan.useTools { return try await ToolReview.run(plan.request) }
+                return try await InsightAnalysis.run(plan.request, ask: ask)
+            }
         }
         if !automatic || existing == nil {
             // A revert can yield a familiar tree with a new commit. Verify both refs and the prose before publishing.

@@ -34,6 +34,12 @@ final class Preferences {
     var hidesExcluded: Bool { didSet { store.set(hidesExcluded, forKey: "hidesExcluded") } }
     var combines: Bool { didSet { store.set(!combines, forKey: "separates") } }
     var language: InsightLanguage { didSet { store.set(language.rawValue, forKey: "language") } }
+    var profile: AgentProfile { didSet { profile.save(in: store) } }
+
+    func selectAgent(_ agent: ReviewAgent) {
+        guard agent.canRun, agent != profile.agent else { return }
+        profile = .saved(in: store, agent: agent)
+    }
     private(set) var concealed: [String: [String]] { didSet { store.set(concealed, forKey: "concealed") } }
 
     @ObservationIgnored var panes: Panes {
@@ -43,6 +49,7 @@ final class Preferences {
 
     init(store: UserDefaults = .standard) {
         self.store = store
+        profile = .saved(in: store)
         let size = store.double(forKey: "fontSize")
         fontSize = size > 0 ? size : 14
         isSplit = store.bool(forKey: "split")

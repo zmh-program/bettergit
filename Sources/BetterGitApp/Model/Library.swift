@@ -80,6 +80,7 @@ final class Library {
         viewed = Viewed(store: store)
         faces = Faces(backend: backend)
         let insights = Insights(backend: backend)
+        insights.configure(.saved(in: store))
         self.insights = insights
         warmSource = autoWarm
         self.warmFile = warmFile

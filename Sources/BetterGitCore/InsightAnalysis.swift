@@ -48,8 +48,15 @@ enum InsightAnalysis {
         return answer
     }
 
-    private static func analyze(
+    @concurrent static func plain(
         _ input: InsightRequest, ask: @escaping @Sendable (String) async throws -> String
+    ) async throws -> Insight {
+        guard input.action != .review else { throw unavailable }
+        return try await analyze(input, plainText: true, ask: ask)
+    }
+
+    private static func analyze(
+        _ input: InsightRequest, plainText: Bool = false, ask: @escaping @Sendable (String) async throws -> String
     ) async throws -> Insight {
         try Task.checkCancellation()
         var packet = Packet()
@@ -84,6 +91,18 @@ enum InsightAnalysis {
                 guard let diff = entry.diff else { throw unavailable }
                 packet.text = diff
                 packet.partial = entry.excerpt
+            }
+            if plainText {
+                let task =
+                    input.action == .translate
+                    ? "Translate only the text field. Preserve identifiers, URLs, Markdown and code."
+                    : "Explain the code briefly. Trace ownership, lifecycle and edge cases when relevant. Quote the key expression."
+                let data = String(decoding: try JSONEncoder().encode(packet), as: UTF8.self)
+                guard data.utf8.count < 140_000 else { throw unavailable }
+                let answer = try await ask("\(task) Return only prose. Do not call tools.\nDATA\n\(data)")
+                try Task.checkCancellation()
+                guard !sensitive(answer) else { throw blocked }
+                return Insight(summary: try clean(answer, limit: 24_000), partial: packet.partial)
             }
             let reply = try await send(packet, input, mayRead: false, ask: ask)
             guard reply.read == nil, reply.notes?.isEmpty != false else { throw invalid }
@@ -310,7 +329,7 @@ enum InsightAnalysis {
         return item
     }
 
-    private static func context(_ text: String, limit: Int) -> String? {
+    static func context(_ text: String, limit: Int) -> String? {
         let value = String(decoding: text.utf8.prefix(limit), as: UTF8.self)
         return value.isEmpty || sensitive(String(decoding: text.utf8.prefix(limit + 512), as: UTF8.self)) ? nil : value
     }
@@ -347,11 +366,11 @@ enum InsightAnalysis {
         return text
     }
 
-    private static func allowed(_ change: Change) -> Bool {
+    static func allowed(_ change: Change) -> Bool {
         !change.binary && safePath(change.path) && (change.oldPath.map(safePath) ?? true)
     }
 
-    private static func safePath(_ path: String) -> Bool {
+    static func safePath(_ path: String) -> Bool {
         let parts = path.lowercased().split(separator: "/", omittingEmptySubsequences: false)
         guard path.utf8.count <= 600, !path.hasPrefix("/"), !path.contains("\0"), !sensitive(path),
             let name = parts.last
@@ -370,7 +389,7 @@ enum InsightAnalysis {
             ].contains(where: { name.hasSuffix($0) })
     }
 
-    private static func sensitive(_ text: String) -> Bool {
+    static func sensitive(_ text: String) -> Bool {
         text.range(
             of:
                 #"(?i)-----BEGIN [A-Z ]*PRIVATE KEY-----|bearer\s+[a-z0-9._+/-]{12,}|\b(?:gh[porsu]_|github_pat_|sk-|AKIA|xox[baprs]-)[\w-]{12,}|(?:password|secret|api[_-]?key|token)[\s"']*[:=]\s*["']?[\w+/.-]{8,}|://[^\s/@]+:[^\s/@]+@"#,

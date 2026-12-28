@@ -4,6 +4,7 @@ package struct ReviewSegment: Codable, Equatable, Hashable, Sendable {
     package let side: Side
     package let line, endLine, start, end: Int
     package let quote, explanation: String
+    package var related: ReviewLink?
 
     package init(side: Side, line: Int, endLine: Int, start: Int, end: Int, quote: String, explanation: String) {
         self.side = side

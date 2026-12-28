@@ -16,10 +16,21 @@ struct BetterGitCLI {
         bettergit [-C directory] file PATH [--ref REV]
         bettergit [-C directory] worktree [directory]
 
+        bettergit [-C directory] mcp commit REV
+        bettergit [-C directory] mcp pr NUMBER [--commit SHA]
+
+        Connect an external agent to a local MCP server on stdin and stdout.
+        Use one fixed review per server. Tools read committed changes and save
+        local annotations, links, priorities, translations and summaries.
+        open_review shows the change in Better Git. Nothing is posted to GitHub.
+
         bettergit [-C directory] warm pr NUMBER ... [--language CODE] [--refresh] [--json]
+                                  [--agent deepseek|codex|claude] [--model NAME] [--effort LEVEL]
 
         Prepare an Agent guide without opening a window. Requires GitHub access.
         On a cache miss or --refresh, Agent sends PR details and diff excerpts to the API and uses credits.
+        Without an agent override this uses the existing DeepSeek Flash warmup.
+        --agent uses that agent's settings, including custom instructions, and your CLI account.
         --json prints one snapshot per line. Languages default to the app setting (zh-Hans).
         Supported codes: zh-Hans, zh-Hant, en, ja, ko, es, fr, de, pt, original.
 
@@ -63,6 +74,27 @@ struct BetterGitCLI {
             print(usage)
             return
         }
+        let index = args.first == "-C" || args.first == "--repo" ? 2 : 0
+        if args.indices.contains(index), args[index] == "mcp" {
+            var target = args
+            target.remove(at: index)
+            if target.count == index + 1, ["--help", "-h"].contains(target[index]) {
+                print(usage)
+                return
+            }
+            do {
+                let selected = UserDefaults(suiteName: "local.bettergit.app")?.string(forKey: "language")
+                try await Reader.shared.serveReview(
+                    arguments: target, language: selected.flatMap(InsightLanguage.init) ?? .simplifiedChinese
+                ) { command in
+                    guard let url = appURL else { throw CocoaError(.fileNoSuchFile) }
+                    if let message = try await send(command, to: url) {
+                        throw NSError(domain: "BetterGit", code: 1, userInfo: [NSLocalizedDescriptionKey: message])
+                    }
+                }
+                return
+            } catch { fail(error.localizedDescription) }
+        }
         do {
             if let command = try WarmCommand(args) {
                 await warm(command)
@@ -103,7 +135,8 @@ struct BetterGitCLI {
         var failed = false
         for number in command.numbers {
             do {
-                let plan = try await reader.prepareWarm(repo, number: number, language: language)
+                let plan = try await reader.prepareWarm(
+                    repo, number: number, language: language, profile: command.profile)
                 let result = try await reader.warm(plan, refresh: command.refresh)
                 var output = Data()
                 if command.json {
