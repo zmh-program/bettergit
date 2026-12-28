@@ -1,0 +1,4 @@
+.build/
+.DS_Store
+Better Git.app/
+.swiftpm/
