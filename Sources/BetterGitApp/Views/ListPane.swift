@@ -205,7 +205,8 @@ private struct Entries: View {
             case .commit(let commit): .commit(subject.item, commit)
             case .worktree(let tree, _):
                 .worktree(subject, tree, browser.worktreeStats[tree.path], footprint.usage[tree.path], largest: largest)
-            case .branch(let name, _), .file(let name, _): .branch(subject, name, isCurrent: false, size: nil)
+            case .branch(let name, _), .file(let name, _), .saved(let name, _):
+                .branch(subject, name, isCurrent: false, size: nil)
             case .span: .branch(subject, subject.title, isCurrent: false, size: nil)
             }
         }
@@ -294,7 +295,7 @@ private struct EntryList: View {
                 NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: tree.path)])
             }
             menu.append("Copy Path") { NSPasteboard.general.copy(tree.path) }
-        case .span, .file: return nil
+        case .span, .file, .saved: return nil
         }
         return menu
     }

@@ -25,6 +25,7 @@ private actor InboxSource: Backend {
     func file(_ repo: Repository, ref: String, path: String) async throws -> Document {
         Document(text: ref, binary: false, truncated: false)
     }
+    func file(_ set: ChangeSet, _ change: Change, side: Side) async throws -> Document { throw CancellationError() }
     func preview(_ repo: Repository, ref: String, path: String) async throws -> PreviewFile {
         throw CancellationError()
     }

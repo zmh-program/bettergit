@@ -371,7 +371,7 @@ extension Canvas {
         }
         menu.append("Copy Path") { [weak self] in self?.perform(.copyPath, on: block) }
         if block.hasFaces {
-            let other = block.report == nil ? "Show Rendered" : "Show Semantic Diff"
+            let other = block.hasMeaning ? "Show Semantic Diff" : "Show Rendered"
             menu.append(block.isRendered || block.isBrief ? "Show Source" : other) { [weak self] in
                 self?.perform(.turn, on: block)
             }
@@ -430,7 +430,7 @@ extension Canvas {
     }
 
     private func text(of block: Block, in page: Page) -> String? {
-        guard case .file = page.subject.kind else { return nil }
+        guard page.subject.file != nil else { return nil }
         if block.diff == nil, case .prose(let script)? = block.preview {
             return script.new.map(\.plain).joined(separator: "\n")
         }

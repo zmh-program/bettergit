@@ -166,7 +166,9 @@ extension Canvas {
 
     private func title(of deed: Brief.Deed?) -> String? {
         switch deed {
-        case .place(let place): "Go to \((place.path as NSString).lastPathComponent), Line \(place.line)"
+        case .place(let place):
+            "Go to \((place.path as NSString).lastPathComponent), Line \(place.line)"
+                + (place.side == .left ? " in the Old Version" : "")
         case .lines: "Go to Code"
         case .group: "Open or Fold"
         case .list: "Show All"
@@ -176,13 +178,12 @@ extension Canvas {
 
     // MARK: Going to a place
 
-    // A place is looked for in the change it was named in first. The browser finds the files that are not part of it.
+    // A place is looked for in the change it was named in first. Files that are not part of it, and lines that its
+    // hunks leave out, are opened by the browser in the version the place is in.
     func go(to place: SemanticLocation, from block: Block) {
-        func holds(_ file: Block) -> Bool {
-            guard file.isFile, file.owner == block.owner else { return false }
-            return file.path == place.path || place.side == .left && file.change?.oldPath == place.path
-        }
-        guard let index = blocks.firstIndex(where: holds) else {
+        guard let index = blocks.firstIndex(where: { $0.owner == block.owner && $0.isNamed(place.path, place.side) }),
+            blocks[index].isPending || lines(at: place, in: blocks[index]) != nil
+        else {
             onPlace?(place, block)
             return
         }
@@ -209,13 +210,23 @@ extension Canvas {
         else { return }
         let block = blocks[index]
         pendingPlace = nil
-        if block.isRendered { block.turn() }
-        guard let lines = block.diff.flatMap({ Diff.Index($0).lines(at: place) }) else {
-            relayout(keeping: position())
-            scroll(toY: tops[index])
+        guard let lines = lines(at: place, in: block) else {
+            // A file by itself has no other place to look in.
+            guard block.change != nil, onPlace != nil else { return scroll(toY: tops[index]) }
+            // The view this may be called from is still being brought up to date.
+            DispatchQueue.main.async { [weak self] in self?.onPlace?(place, block) }
             return
         }
+        if block.isRendered { block.turn() }
         show(lines, in: block)
+    }
+
+    // The lines of a place whose beginning is there to go to.
+    private func lines(at place: SemanticLocation, in block: Block) -> Range<Int>? {
+        guard let diff = block.diff else { return nil }
+        let index = Diff.Index(diff)
+        guard index.lines(at: SemanticLocation(place.path, place.side, place.line)) != nil else { return nil }
+        return index.lines(at: place)
     }
 
     // Brings lines up in the code and marks them until the reader goes on. Of a long stretch its first line will do.

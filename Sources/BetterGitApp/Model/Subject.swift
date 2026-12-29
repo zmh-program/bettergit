@@ -9,6 +9,8 @@ struct Subject: Hashable, Identifiable, Sendable {
         case branch(String, base: String)
         case worktree(Worktree, base: String?)
         case file(String, ref: String)
+        // A file as it is saved in a worktree, which no revision may hold yet.
+        case saved(String, in: Worktree)
     }
 
     // Commits are listed oldest first, the order they are read in.
@@ -22,14 +24,15 @@ struct Subject: Hashable, Identifiable, Sendable {
     let repo: Repository
     let kind: Kind
 
-    // The row this occupies in a list. Every scope and revision of a pull request shares one row.
+    // The row this occupies in a list. Every scope and revision of a pull request shares one row, and so do a
+    // worktree and the files saved in it.
     var item: String {
         switch kind {
         case .pull(let pr, _): "pull:\(pr.id)"
         case .commit(let commit): "commit:\(repo.path):\(commit.sha)"
         case .span(let commits): "span:\(repo.path):\(Self.range(commits))"
         case .branch(let name, _): "branch:\(repo.path):\(name)"
-        case .worktree(let tree, _): "worktree:\(tree.path)"
+        case .worktree(let tree, _), .saved(_, let tree): "worktree:\(tree.path)"
         case .file(let path, _): "file:\(repo.path):\(path)"
         }
     }
@@ -39,6 +42,7 @@ struct Subject: Hashable, Identifiable, Sendable {
         case .pull(_, .since(let sha)): "\(item)@since:\(sha)"
         case .pull(_, .commit(let commit)): "\(item)@\(commit.sha)"
         case .pull(_, .span(let commits)): "\(item)@\(Self.range(commits))"
+        case .saved(let path, _): "\(item)@file:\(path)"
         default: item
         }
     }
@@ -55,7 +59,23 @@ struct Subject: Hashable, Identifiable, Sendable {
         case .branch(let name, let base): .revisions(base: base, head: name, mergeBase: true)
         case .worktree(let tree, let base?): .revisions(base: base, head: tree.sha, mergeBase: true)
         case .worktree(let tree, nil): .workingTree(tree.path)
-        case .file: nil
+        case .file, .saved: nil
+        }
+    }
+
+    // The path of a file that is read by itself.
+    var file: String? {
+        switch kind {
+        case .file(let path, _), .saved(let path, _): path
+        default: nil
+        }
+    }
+
+    // The worktree that is read as it is saved. It changes while it is read, and HEAD does not know of that.
+    var checkout: Worktree? {
+        switch kind {
+        case .worktree(let tree, nil), .saved(_, let tree): tree
+        default: nil
         }
     }
 
@@ -64,7 +84,7 @@ struct Subject: Hashable, Identifiable, Sendable {
         switch kind {
         case .pull, .commit, .span: true
         case .worktree(_, let base): base != nil
-        case .branch, .file: false
+        case .branch, .file, .saved: false
         }
     }
 
@@ -87,7 +107,7 @@ struct Subject: Hashable, Identifiable, Sendable {
         case .pull(_, .span(let commits)), .span(let commits): commits.last?.sha
         case .pull(let pr, _): pr.head
         case .branch(let name, _): name
-        case .worktree(let tree, _): tree.sha
+        case .worktree(let tree, _), .saved(_, let tree): tree.sha
         case .file(_, let ref): ref
         }
     }
@@ -104,7 +124,7 @@ struct Subject: Hashable, Identifiable, Sendable {
         case .pull(let pr, _): pr.title
         case .branch(let name, _): name
         case .worktree(let tree, _): tree.title
-        case .file(let path, _): path
+        case .file(let path, _), .saved(let path, _): path
         }
     }
 
@@ -117,7 +137,7 @@ struct Subject: Hashable, Identifiable, Sendable {
         case .span(let commits):
             guard let root, let first = commits.first, let last = commits.last else { return nil }
             return URL(string: "\(root)/compare/\(first.sha)%5E...\(last.sha)")
-        case .branch, .worktree, .file: return nil
+        case .branch, .worktree, .file, .saved: return nil
         }
     }
 
@@ -176,7 +196,11 @@ extension Worktree {
 
 extension Repository {
     func location(of path: String, in subject: Subject) -> URL {
-        let root = if case .worktree(let tree, _) = subject.kind { tree.path } else { self.path }
+        let root =
+            switch subject.kind {
+            case .worktree(let tree, _), .saved(_, let tree): tree.path
+            default: self.path
+            }
         return URL(fileURLWithPath: root).appendingPathComponent(path)
     }
 }

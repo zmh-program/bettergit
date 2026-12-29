@@ -79,6 +79,13 @@ final class Diff: Sendable {
         isWhole = !isTruncated && !builder.isClipped && builder.hunks.isEmpty && lines.count < 10_000
     }
 
+    func reads(like other: Diff) -> Bool {
+        isPatch == other.isPatch && isWhole == other.isWhole && isTruncated == other.isTruncated
+            && lines.elementsEqual(other.lines) {
+                $0.kind == $1.kind && $0.old == $1.old && $0.new == $1.new && $0.text == $1.text
+            }
+    }
+
     func source(_ side: Side) -> String {
         let hidden: Line.Kind = side == .left ? .added : .removed
         return lines.lazy.filter { $0.kind != hidden }.map(\.text).joined(separator: "\n")

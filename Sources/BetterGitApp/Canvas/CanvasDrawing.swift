@@ -10,8 +10,11 @@ extension Canvas {
         context.textMatrix = CGAffineTransform(scaleX: 1, y: -1)
         isDrawing = true
         defer { isDrawing = false }
-        for index in blocks(in: dirtyRect) where !blocks[index].isCollapsed {
+        let now = ProcessInfo.processInfo.systemUptime
+        for index in blocks(in: dirtyRect) {
             let block = blocks[index]
+            if block.seen == nil, block.isCollapsed || !block.isPending { block.seen = now }
+            guard !block.isCollapsed else { continue }
             let top = tops[index] + Metrics.header
             if block.isRendered {
                 drawSheet(of: block, at: top, in: dirtyRect, context)
@@ -25,7 +28,6 @@ extension Canvas {
                 draw(line, at: NSPoint(x: 38, y: top + 36), in: context)
             case .ready(let diff):
                 guard let layout = block.layout(metrics) else { continue }
-                block.isSeen = true
                 var row = layout.row(at: dirtyRect.minY - top)
                 while row < layout.rows.count, top + layout.top(of: row) < dirtyRect.maxY {
                     let rect = NSRect(

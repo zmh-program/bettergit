@@ -15,6 +15,19 @@ final class Page: Identifiable {
         case failed(String)
     }
 
+    // One version of a file, and what it was read from.
+    private struct Edition: Sendable {
+        let content: Block.Content
+        let preview: Preview?
+        let origin: String
+    }
+
+    // A newer version that is held back for a moment, so that it comes up together with what it means.
+    private struct Draft {
+        let edition: Edition
+        let timer: Task<Void, Never>
+    }
+
     let subject: Subject
     let cover: Block?
     private(set) var phase = Phase.waiting
@@ -39,10 +52,14 @@ final class Page: Identifiable {
     @ObservationIgnored private var watcher: Watcher?
     @ObservationIgnored private var developers: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var students: [String: Task<Void, Never>] = [:]
-    @ObservationIgnored private var paths: Set<String> = []
-    // How many files are worked on at once to tell what their changes mean, and how long their lines wait for it.
+    @ObservationIgnored private var drafts: [String: Draft] = [:]
+    // The files that could not be told about. They are asked about again with the next refresh.
+    @ObservationIgnored private var unanswered: Set<String> = []
+    @ObservationIgnored private var versions: Set<Brief.Version> = []
+    // How many files are worked on at once to tell what their changes mean.
     private static let desks = 4
-    private static let patience = Duration.milliseconds(150)
+    // How long a refresh leaves what a file says in sight when the answer for its new lines is not there yet.
+    private static let patience = Duration.milliseconds(200)
     // What images and pages may take up before they are only read as they come into sight.
     private static let allowance = 64 * 1024 * 1024
     @ObservationIgnored private var isActive = false
@@ -53,11 +70,7 @@ final class Page: Identifiable {
     init(_ subject: Subject, backend: any Backend) {
         self.subject = subject
         self.backend = backend
-        if case .file = subject.kind {
-            cover = nil
-        } else {
-            cover = Block(path: "", owner: subject.id, content: .cover)
-        }
+        cover = subject.file == nil ? Block(path: "", owner: subject.id, content: .cover) : nil
     }
 
     static func open(_ subject: Subject, backend: any Backend) async throws -> Page {
@@ -124,6 +137,7 @@ final class Page: Identifiable {
         developers = [:]
         dismiss()
         for block in blocks {
+            if let edition = drafts[block.id]?.edition { show(edition, of: block) }
             if case .loading = block.content { block.isRequested = false }
             if block.isDeveloping { (block.isDeveloping, block.isRequested) = (false, false) }
         }
@@ -149,38 +163,80 @@ final class Page: Identifiable {
         }
     }
 
-    // Works out what a change means while its lines are read, so that both can come up together.
-    @discardableResult private func study(_ block: Block) -> Task<Void, Never>? {
-        if let student = students[block.id] { return student }
-        guard !block.isStudied, students.count < Self.desks, let set, let change = block.change else { return nil }
+    // Works out what a change means while its lines are read. The lines never wait for it. Returns whether it is
+    // being worked on.
+    @discardableResult private func study(_ block: Block) -> Bool {
+        if students[block.id] != nil { return true }
+        guard !block.isStudied, students.count < Self.desks, let set, let change = block.change else { return false }
         block.isStudied = true
-        let student = Task { [backend] in
-            var report = block.report
-            // When the answer fails to come, the last one is still the best there is.
-            do { report = try await backend.semantics(set, change) } catch {}
+        students[block.id] = Task { [backend] in
+            var report: SemanticReport?
+            var isAnswered = true
+            do { report = try await backend.semantics(set, change) } catch { isAnswered = false }
             guard !Task.isCancelled else { return }
             students[block.id] = nil
-            receive(report, for: block)
+            if isAnswered { unanswered.remove(block.id) } else { unanswered.insert(block.id) }
+            // The file can have been saved again after its lines were read. Then this may be about lines that are not
+            // there yet, and the refresh that brings them asks anew.
+            let shown = drafts[block.id]?.edition.origin ?? block.origin
+            if shown == origin(of: change.path, in: set) { receive(report, for: block) }
             studyOn()
         }
-        students[block.id] = student
-        return student
+        return true
     }
 
     // Goes on with the files nearest to what is being read.
     private func studyOn() {
         while isActive, students.count < Self.desks, let block = nearest({ $0.isRequested && !$0.isStudied }) {
-            guard study(block) != nil else { return }
+            guard study(block) else { return }
         }
     }
 
+    // Takes the place of what was said before, also when there is nothing to say or it could not be told.
     private func receive(_ report: SemanticReport?, for block: Block) {
+        let draft = drafts.removeValue(forKey: block.id)
+        draft?.timer.cancel()
+        if let edition = draft?.edition { put(edition, in: block) }
         // Without anything to say about it, a file is read as it is written.
         let report = report?.items.isEmpty == false ? report : nil
-        let reached = Set(report?.items.flatMap { $0.related.map(\.path) } ?? [])
+        let reached = Set(report?.items.flatMap { $0.related.map(Brief.Version.init) } ?? [])
         // A file that is still being read comes up with it.
-        guard block.receive(report, touched: reached.intersection(paths)), !block.isPending else { return }
-        onUpdate?(.block(block))
+        let isNews = block.receive(report, touched: reached.intersection(versions)) || draft != nil
+        if isNews, !block.isPending { onUpdate?(.block(block)) }
+    }
+
+    private func put(_ edition: Edition, in block: Block) {
+        block.origin = edition.origin
+        block.show(edition.content, edition.preview)
+    }
+
+    // What was said about the lines before goes with them.
+    private func show(_ edition: Edition, of block: Block) {
+        drafts.removeValue(forKey: block.id)?.timer.cancel()
+        put(edition, in: block)
+        block.forget(isRenewing: students[block.id] != nil || !block.isStudied)
+    }
+
+    // New lines come up at once. Only where the reader looks at what the change means, the last version stays as a
+    // whole until the new one can say as much, for a moment at most: taking it away in between would move or hide
+    // what is being read.
+    private func receive(_ edition: Edition, for block: Block) {
+        if block.holds(edition.content) {
+            drafts.removeValue(forKey: block.id)?.timer.cancel()
+            block.origin = edition.origin
+            return
+        }
+        guard block.isTelling, !block.isStudied, case .ready = edition.content else { return show(edition, of: block) }
+        drafts[block.id] = Draft(edition: edition, timer: drafts[block.id]?.timer ?? hold(block))
+    }
+
+    private func hold(_ block: Block) -> Task<Void, Never> {
+        Task {
+            try? await Task.sleep(for: Self.patience)
+            guard !Task.isCancelled, let edition = drafts[block.id]?.edition else { return }
+            show(edition, of: block)
+            onUpdate?(.block(block))
+        }
     }
 
     // Lets go of what nobody waits for any more. It is asked for again when the page is.
@@ -193,9 +249,7 @@ final class Page: Identifiable {
     }
 
     private func preview(of block: Block) async -> Preview? {
-        if case .file(let path, let ref) = subject.kind {
-            return await Self.preview(path, ref: ref, content: block.content, repo: subject.repo, backend: backend)
-        }
+        if let source { return await source.preview(block.path, content: block.content) }
         guard let set, let change = block.change else { return nil }
         return await Self.preview(change, in: set, content: block.content, repo: subject.repo, backend: backend)
     }
@@ -266,16 +320,18 @@ final class Page: Identifiable {
         if subject.pull != nil, talks { retryDiscussion() }
         if subject.commits.count > 1, census == nil { census = Task { await countStrays() } }
         if !subject.isImmutable { invalidate() }
-        if case .worktree(let tree, nil) = subject.kind {
+        if let tree = subject.checkout {
             watcher = Watcher(tree.path) { [weak self] in self?.invalidate() }
         }
     }
 
     private func prepare() async throws {
-        if case .file(let path, let ref) = subject.kind {
-            let content = try await Self.content(path, ref: ref, repo: subject.repo, backend: backend)
+        if let path = subject.file {
+            try await survey()
+            guard let source else { return }
+            let content = try await source.content(path)
             let block = Block(path: path, owner: subject.id, content: content)
-            block.show(await Self.preview(path, ref: ref, content: content, repo: subject.repo, backend: backend))
+            block.show(await source.preview(path, content: content))
             try Task.checkCancellation()
             blocks = [block]
             return
@@ -294,7 +350,7 @@ final class Page: Identifiable {
             for block in first {
                 // How an image or a page looks can take a while. The page does not wait for it.
                 if let set = self.set, block.change?.binary == true {
-                    place(block, in: set)
+                    block.origin = origin(of: block.path, in: set)
                     block.show(.note("Binary file"))
                     continue
                 }
@@ -318,7 +374,14 @@ final class Page: Identifiable {
             return block
         }
         if changes != set.changes { changes = set.changes }
-        paths = Set(set.changes.map(\.path))
+        unanswered.formIntersection(blocks.map(\.id))
+        versions = Set(
+            set.changes.flatMap { change in
+                [
+                    Brief.Version(path: change.path, side: .right),
+                    Brief.Version(path: change.oldPath ?? change.path, side: .left),
+                ]
+            })
     }
 
     // The code comes first, then the other parts in the order they ask for attention. Within a part every folder
@@ -369,25 +432,38 @@ final class Page: Identifiable {
     private func load(_ block: Block) async {
         guard let set, let change = block.change else { return }
         block.isDeveloping = true
-        let student = study(block)
+        let origin = origin(of: change.path, in: set)
+        if block.origin != origin {
+            // What was found out before the page was left may be about another version.
+            block.origin = origin
+            block.forget(isRenewing: false)
+            block.restudy()
+        }
+        study(block)
         let content = await Self.content(change, in: set, backend: backend)
         var preview: Preview?
         if !block.isCollapsed, block.preview != nil || weight < Self.allowance {
             preview = await Self.preview(change, in: set, content: content, repo: subject.repo, backend: backend)
         }
-        if let student { await Patience.wait(for: student, atMost: Self.patience) }
         // Leaving the page has already given the block back, and it may be read again by now.
         guard !Task.isCancelled else { return }
         block.isDeveloping = false
-        place(block, in: set)
+        // A refresh can have gone past this while it was read. What came with that is newer, and what did not come
+        // is read again.
+        guard block.origin == origin, block.change == change, set.base == self.set?.base, set.head == self.set?.head
+        else {
+            if case .loading = block.content { block.isRequested = false }
+            return
+        }
+        // Saved again in between, the file may have been told about in another version than the one read here.
+        if block.hasMeaning, self.origin(of: change.path, in: set) != origin { block.forget(isRenewing: false) }
         block.show(content, preview)
     }
 
-    // Notes where the content of a block comes from: the two sides that were compared, and in a worktree the moment
-    // the file was saved.
-    private func place(_ block: Block, in set: ChangeSet) {
-        block.stamp = stamp(block.path)
-        block.origin = "\(set.base) \(set.head) \(block.stamp?.timeIntervalSince1970 ?? 0)"
+    // Names what a file is read from: the two sides that are compared, and in a worktree the moment it was saved.
+    // It is taken before the file is read, so an edit while that goes on counts as newer than what was read.
+    private func origin(of path: String, in set: ChangeSet) -> String {
+        "\(set.base) \(set.head) \(stamp(path)?.timeIntervalSince1970 ?? 0)"
     }
 
     // Asks for the whole file as context, so unchanged lines expand instantly and highlighting starts from line one.
@@ -437,106 +513,102 @@ final class Page: Identifiable {
         }
     }
 
-    private static func preview(
-        _ path: String, ref: String, content: Block.Content, repo: Repository, backend: any Backend
-    ) async -> Preview? {
-        guard let kind = PreviewKind.detect(path) else { return nil }
-        guard kind == .markdown else {
-            return await Preview.read(kind, old: nil) { try await backend.preview(repo, ref: ref, path: path) }
-        }
-        var source: String?
-        if case .ready(let diff) = content, diff.isWhole { source = diff.source(.right) }
-        if source.map(Preview.isPointer) ?? true {
-            do {
-                source = try await backend.preview(repo, ref: ref, path: path).text
-            } catch {
-                return .failed(error.localizedDescription)
-            }
-        }
-        guard let source else { return .failed("This document could not be read.") }
-        return await Preview.markdown(old: nil, new: source, path: path, oldPath: nil) { path, _ in
-            try? await backend.preview(repo, ref: ref, path: path)
+    // Where a file that is read by itself comes from.
+    private var source: FileSource? {
+        switch subject.kind {
+        case .file(_, let ref): FileSource(backend: backend, repo: subject.repo, ref: ref)
+        case .saved: set.map { FileSource(backend: backend, repo: subject.repo, ref: $0.base, set: $0) }
+        default: nil
         }
     }
 
-    // Words that Git takes for bytes, or keeps elsewhere, are read the way the preview reads them.
-    private static func content(_ path: String, ref: String, repo: Repository, backend: any Backend) async throws
-        -> Block.Content
-    {
-        let document = try await backend.file(repo, ref: ref, path: path)
-        var text = document.binary ? nil : document.text
-        if let kind = PreviewKind.detect(path), kind == .markdown || kind == .svg, text.map(Preview.isPointer) ?? true,
-            let found = try? await backend.preview(repo, ref: ref, path: path).text
-        {
-            text = found
+    // Finds out what is saved in a worktree that HEAD does not hold, before one of its files is read.
+    private func survey() async throws {
+        guard case .saved(_, let tree) = subject.kind else { return }
+        set = try await backend.changes(subject.repo, .workingTree(tree.path))
+    }
+
+    private func reloadFile(_ path: String) async {
+        guard (try? await survey()) != nil, let source else { return }
+        let content: Block.Content
+        do { content = try await source.content(path) } catch {
+            // A revision stays what it is. A saved file can be gone.
+            guard subject.checkout != nil else { return }
+            content = .note(error.localizedDescription)
         }
-        guard let text else { return .note("Binary file") }
-        let diff = await Diff.read(file: text, path: path, isTruncated: document.truncated)
-        return diff.lines.isEmpty ? .note("Empty file") : .ready(diff)
+        guard !Task.isCancelled, let block = blocks.first else { return }
+        switch (content, block.content) {
+        case (.ready(let fresh), .ready(let shown)) where fresh.lines.map(\.text) == shown.lines.map(\.text): return
+        case (.note(let fresh), .note(let shown)) where fresh == shown && block.kind == nil: return
+        default: break
+        }
+        let preview = await source.preview(path, content: content)
+        guard !Task.isCancelled else { return }
+        block.show(content, preview)
+        onUpdate?(.block(block))
     }
 
     private func reload() async {
-        if case .file(let path, let ref) = subject.kind {
-            guard let content = try? await Self.content(path, ref: ref, repo: subject.repo, backend: backend) else {
-                return
-            }
-            guard !Task.isCancelled, let block = blocks.first else { return }
-            if case .ready(let fresh) = content, let shown = block.diff,
-                fresh.lines.map(\.text) == shown.lines.map(\.text)
-            {
-                return
-            }
-            let preview = await Self.preview(path, ref: ref, content: content, repo: subject.repo, backend: backend)
-            guard !Task.isCancelled else { return }
-            block.show(content, preview)
-            onUpdate?(.block(block))
-            return
-        }
+        if let path = subject.file { return await reloadFile(path) }
         guard let comparison = subject.comparison, let shown = set,
             let fresh = try? await backend.changes(subject.repo, comparison), !Task.isCancelled
         else { return }
         let isMoved = fresh.base != shown.base || fresh.head != shown.head
         let known = Dictionary(blocks.map { ($0.path, $0) }, uniquingKeysWith: { first, _ in first })
+        var origins: [String: String] = [:]
         let stale = fresh.changes.filter { change in
             guard let block = known[change.path], block.isRequested else { return false }
-            return isMoved || block.change != change || block.stamp != stamp(change.path)
+            let origin = origin(of: change.path, in: fresh)
+            origins[change.path] = origin
+            return block.change != change || (drafts[block.id]?.edition.origin ?? block.origin) != origin
         }
-        guard isMoved || !stale.isEmpty || fresh.changes != shown.changes else { return }
+        guard isMoved || !stale.isEmpty || !unanswered.isEmpty || fresh.changes != shown.changes else { return }
         let seen = Set(stale.filter { known[$0.path]?.preview != nil }.map(\.path))
-        let contents = await withTaskGroup(of: (String, Block.Content, Preview?).self) { [backend, subject] group in
+        let editions = await withTaskGroup(of: (String, Edition).self) { [backend, subject, origins] group in
             for change in stale {
                 group.addTask {
                     let content = await Self.content(change, in: fresh, backend: backend)
-                    guard seen.contains(change.path) else { return (change.path, content, nil) }
-                    let preview = await Self.preview(
-                        change, in: fresh, content: content, repo: subject.repo, backend: backend)
-                    return (change.path, content, preview)
+                    var preview: Preview?
+                    if seen.contains(change.path) {
+                        preview = await Self.preview(
+                            change, in: fresh, content: content, repo: subject.repo, backend: backend)
+                    }
+                    let origin = origins[change.path] ?? ""
+                    return (change.path, Edition(content: content, preview: preview, origin: origin))
                 }
             }
-            var result: [String: (Block.Content, Preview?)] = [:]
-            for await (path, content, preview) in group { result[path] = (content, preview) }
+            var result: [String: Edition] = [:]
+            for await (path, edition) in group { result[path] = edition }
             return result
         }
         guard !Task.isCancelled else { return }
         apply(fresh)
+        // What is known about a file stands until the new answer is there, as long as its lines do. The answer can hang
+        // on other files.
         for block in blocks {
-            guard let (content, preview) = contents[block.path] else { continue }
-            place(block, in: fresh)
-            block.show(content, preview)
+            let edition = editions[block.path]
+            if edition != nil || students[block.id] != nil || unanswered.contains(block.id)
+                || block.report?.kind.reachesOthers == true
+            {
+                students.removeValue(forKey: block.id)?.cancel()
+                block.restudy()
+            }
+            if let edition { receive(edition, for: block) }
         }
-        // What was said about the lines stands until it is known whether it still holds. That can hang on other files.
-        for block in blocks
-        where contents[block.path] != nil || students[block.id] != nil || block.report?.kind.reachesOthers == true {
-            students.removeValue(forKey: block.id)?.cancel()
-            block.restudy()
+        // Files that were read while this went on still belong to the comparison before.
+        let isBehind = blocks.contains { block in
+            if case .loading = block.content { return false }
+            return block.isRequested && drafts[block.id] == nil
+                && !block.origin.hasPrefix("\(fresh.base) \(fresh.head) ")
         }
+        if isMoved, isBehind { isStale = true }
         onUpdate?(.blocks)
         loadRemaining()
         studyOn()
     }
 
     private func stamp(_ path: String) -> Date? {
-        guard case .worktree(_, nil) = subject.kind else { return nil }
+        guard subject.checkout != nil else { return nil }
         let url = subject.repo.location(of: path, in: subject)
         return try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
     }
@@ -586,27 +658,68 @@ final class Page: Identifiable {
     }
 }
 
-// Waits for some work, but no longer than it is worth. The work goes on by itself.
-@MainActor private final class Patience {
-    private var continuation: CheckedContinuation<Void, Never>?
-
-    static func wait(for work: Task<Void, Never>, atMost time: Duration) async {
-        let patience = Patience()
-        await withCheckedContinuation { continuation in
-            patience.continuation = continuation
-            Task {
-                await work.value
-                patience.end()
-            }
-            Task {
-                try? await Task.sleep(for: time)
-                patience.end()
-            }
-        }
+// Reads one file by itself, at a revision or as it is saved in a worktree.
+private struct FileSource: Sendable {
+    private struct Gone: LocalizedError {
+        var errorDescription: String? { "This file is no longer in the worktree." }
     }
 
-    private func end() {
-        continuation?.resume()
-        continuation = nil
+    let backend: any Backend
+    let repo: Repository
+    let ref: String
+    // What is saved in the worktree and differs from the revision.
+    var set: ChangeSet?
+
+    // What did not change is what the revision holds. What was deleted or moved away must not be read from there.
+    private func saved(_ path: String) throws -> Change? {
+        guard let set else { return nil }
+        if let change = set.changes.first(where: { $0.path == path }) {
+            guard change.kind != .deleted else { throw Gone() }
+            return change
+        }
+        if set.changes.contains(where: { $0.kind == .renamed && $0.oldPath == path }) { throw Gone() }
+        return nil
+    }
+
+    private func read(_ path: String) async throws -> Document {
+        if let set, let change = try saved(path) { return try await backend.file(set, change, side: .right) }
+        return try await backend.file(repo, ref: ref, path: path)
+    }
+
+    private func look(_ path: String) async throws -> PreviewFile {
+        if let set, let change = try saved(path) { return try await backend.preview(set, change, side: .right) }
+        return try await backend.preview(repo, ref: ref, path: path)
+    }
+
+    // Words that Git takes for bytes, or keeps elsewhere, are read the way the preview reads them.
+    func content(_ path: String) async throws -> Block.Content {
+        let document = try await read(path)
+        var text = document.binary ? nil : document.text
+        if let kind = PreviewKind.detect(path), kind == .markdown || kind == .svg, text.map(Preview.isPointer) ?? true,
+            let found = try? await look(path).text
+        {
+            text = found
+        }
+        guard let text else { return .note("Binary file") }
+        let diff = await Diff.read(file: text, path: path, isTruncated: document.truncated)
+        return diff.lines.isEmpty ? .note("Empty file") : .ready(diff)
+    }
+
+    func preview(_ path: String, content: Block.Content) async -> Preview? {
+        guard let kind = PreviewKind.detect(path) else { return nil }
+        guard kind == .markdown else { return await Preview.read(kind, old: nil) { try await look(path) } }
+        var source: String?
+        if case .ready(let diff) = content, diff.isWhole { source = diff.source(.right) }
+        if source.map(Preview.isPointer) ?? true {
+            do {
+                source = try await look(path).text
+            } catch {
+                return .failed(error.localizedDescription)
+            }
+        }
+        guard let source else { return .failed("This document could not be read.") }
+        return await Preview.markdown(old: nil, new: source, path: path, oldPath: nil) { path, _ in
+            try? await look(path)
+        }
     }
 }

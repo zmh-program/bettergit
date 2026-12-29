@@ -315,8 +315,7 @@ final class Browser {
 
     var hasFiles: Bool {
         guard let reading else { return false }
-        if case .file = reading.single?.kind { return false }
-        return true
+        return reading.single?.file == nil
     }
 
     func ref(for repo: Repository) -> String { refs[repo] ?? "HEAD" }
@@ -411,7 +410,7 @@ final class Browser {
             if !subjects.compactMap(\.pull).allSatisfy(pullState.contains) { pullState = .all }
         case .commit, .span: section = .commits
         case .branch: section = .branches
-        case .worktree: section = .worktrees
+        case .worktree, .saved: section = .worktrees
         case .file(let path, let ref):
             section = .files
             // The tree and the branch picker follow the revision the file is read at, and the tree opens down to it.
@@ -923,14 +922,27 @@ final class Browser {
             canvas?.open(block: target.id)
             return
         }
+        if let tree = page.subject.checkout {
+            return jump(to: Subject(repo: page.subject.repo, kind: .saved(path, in: tree)))
+        }
         guard let ref = page.subject.revision else { return }
         jump(to: Subject(repo: page.subject.repo, kind: .file(path, ref: ref)))
     }
 
-    // A caller that did not change itself is read in the project, at the revision that calls what changed.
+    // Opens a place whose lines are not part of what is read, in the version it was found in. The comparison names
+    // both of them, wherever its branches point to by now. What is saved in a worktree has no revision to be read at.
     func open(_ place: SemanticLocation, from block: Block) {
-        guard let page = book?.page(owning: block), let ref = page.subject.revision else { return }
-        let subject = Subject(repo: page.subject.repo, kind: .file(place.path, ref: ref))
+        guard let page = book?.page(owning: block), let set = page.set else { return }
+        let ref = place.side == .left ? set.base : set.head
+        let kind: Subject.Kind
+        if !ref.isEmpty {
+            kind = .file(place.path, ref: ref)
+        } else if place.side == .right, let tree = page.subject.checkout {
+            kind = .saved(place.path, in: tree)
+        } else {
+            return
+        }
+        let subject = Subject(repo: page.subject.repo, kind: kind)
         jump(to: subject)
         // The file may be open already. Otherwise the place is gone to once it is.
         canvas?.expect(place, in: Block.name(of: place.path, in: subject.id))

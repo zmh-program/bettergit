@@ -9,6 +9,7 @@ protocol Backend: Sendable {
     func commits(_ repo: Repository, ref: String, skip: Int, limit: Int, search: String) async throws -> [Commit]
     func paths(_ repo: Repository, ref: String) async throws -> [String]
     func file(_ repo: Repository, ref: String, path: String) async throws -> Document
+    func file(_ set: ChangeSet, _ change: Change, side: Side) async throws -> Document
     func preview(_ repo: Repository, ref: String, path: String) async throws -> PreviewFile
     func preview(_ set: ChangeSet, _ change: Change, side: Side) async throws -> PreviewFile
     func cachedPulls(_ repo: Repository) async -> [PullRequest]
@@ -57,6 +58,9 @@ struct Tracked: Backend {
     func paths(_ repo: Repository, ref: String) async throws -> [String] { try await base.paths(repo, ref: ref) }
     func file(_ repo: Repository, ref: String, path: String) async throws -> Document {
         try await base.file(repo, ref: ref, path: path)
+    }
+    func file(_ set: ChangeSet, _ change: Change, side: Side) async throws -> Document {
+        try await base.file(set, change, side: side)
     }
     func preview(_ repo: Repository, ref: String, path: String) async throws -> PreviewFile {
         try await base.preview(repo, ref: ref, path: path)

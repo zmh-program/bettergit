@@ -78,7 +78,7 @@ enum Tier: Int, CaseIterable {
 extension Page {
     private var committed: ChangeSet? {
         switch subject.kind {
-        case .worktree(_, nil), .file: nil
+        case .worktree(_, nil), .file, .saved: nil
         default: set
         }
     }

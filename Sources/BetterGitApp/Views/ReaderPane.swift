@@ -145,7 +145,7 @@ private struct ReaderHeader: View {
     }
 
     private var isTitleVisible: Bool {
-        if case .file = browser.reading?.single?.kind { return false }
+        if browser.reading?.single?.file != nil { return false }
         return browser.isPastTitle && browser.mode == .changes && width >= 600
     }
 
@@ -221,14 +221,9 @@ private struct ScopeControl: View {
                     }
                 }
             case .worktree(let tree, let base):
-                let target = base ?? browser.base(for: subject.repo)
-                Segments(
-                    items: [(false, "Uncommitted"), (true, target.map { "Since \($0)" } ?? "Since base")],
-                    selection: base != nil, isCompact: true
-                ) { isCommitted in
-                    browser.open(Subject(repo: subject.repo, kind: .worktree(tree, base: isCommitted ? target : nil)))
-                }
-                .disabled(target == nil)
+                sides(of: tree, in: subject.repo, base: base, isCommitted: base != nil)
+            // A file of the worktree is neither of them. Both lead back to the changes around it.
+            case .saved(_, let tree): sides(of: tree, in: subject.repo, base: nil, isCommitted: nil)
             case .branch(_, let base):
                 BranchPicker(repo: subject.repo, title: "Compared with \(base)", selection: base) {
                     browser.setBase($0, for: subject.repo)
@@ -238,13 +233,24 @@ private struct ScopeControl: View {
         }
     }
 
+    private func sides(of tree: Worktree, in repo: Repository, base: String?, isCommitted: Bool?) -> some View {
+        let target = base ?? browser.base(for: repo)
+        let items: [(value: Bool?, title: String)] = [
+            (false, "Uncommitted"), (true, target.map { "Since \($0)" } ?? "Since base"),
+        ]
+        return Segments(items: items, selection: isCommitted, isCompact: true) { isCommitted in
+            browser.open(Subject(repo: repo, kind: .worktree(tree, base: isCommitted == true ? target : nil)))
+        }
+        .disabled(target == nil && isCommitted != nil)
+    }
+
     private func summary(_ picks: [Subject]) -> String {
         let noun =
             switch picks[0].kind {
             case .pull: "pull request"
             case .commit, .span: "commit"
             case .branch: "branch"
-            case .worktree: "worktree"
+            case .worktree, .saved: "worktree"
             case .file: "file"
             }
         return noun == "branch" ? "\(picks.count) branches" : Subject.count(picks.count, noun)

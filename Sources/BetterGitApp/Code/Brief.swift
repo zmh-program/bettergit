@@ -7,7 +7,7 @@ struct Brief {
         case summary
         case group(Int)
         case item(Int)
-        // A file with places that an item reaches, such as the callers of a function.
+        // A file with places that may refer to an item, in one of its two versions.
         case place(item: Int, file: Int)
         case more(List, Int)
         case remark
@@ -170,7 +170,7 @@ struct Brief {
             for item in group.items.prefix(count) {
                 rows.append(.item(item))
                 let files = source.files[item].count
-                // Who depends on a change is part of what it means for code. Elsewhere it waits until it is asked for.
+                // Where a change may reach is part of what it means for code. Elsewhere it waits until it is asked for.
                 guard files > 0, isFollowed || opened.contains(item) else { continue }
                 let reached = shown(files, of: .places(item), limit: few)
                 rows += (0..<reached).map { Row.place(item: item, file: $0) }
@@ -229,8 +229,9 @@ struct Brief {
         if case .place(let item, let file) = row {
             let file = source.files[item][file]
             let lines = file.places.map { String($0.line) }.joined(separator: ", ")
-            return "\(file.path), \(file.places.count == 1 ? "line" : "lines") \(lines)"
-                + (source.touched.contains(file.path) ? ", also changed" : "")
+            return "\(file.version.path), \(file.places.count == 1 ? "line" : "lines") \(lines)"
+                + (file.version.side == .left ? " in the old version" : "")
+                + (source.touched.contains(file.version) ? ", also changed" : "")
         }
         guard case .item(let index) = row else {
             let setting = rows.firstIndex(of: row).map { settings[$0] }
@@ -255,6 +256,12 @@ struct Brief {
 }
 
 extension Brief {
+    // A file on one side of the comparison. The same path can hold other code on each of them.
+    struct Version: Hashable, Sendable {
+        let path: String
+        let side: Side
+    }
+
     // A report in the order it is read, with a name for everything that can be opened.
     struct Source {
         struct Group {
@@ -265,19 +272,19 @@ extension Brief {
         }
 
         struct File {
-            let path: String
+            let version: Version
             let places: [SemanticLocation]
         }
 
         let id = Diff.nextID()
         let report: SemanticReport
         // The files it reaches that are part of the same change.
-        let touched: Set<String>
+        let touched: Set<Version>
         let groups: [Group]
         let names: [String]
         let files: [[File]]
 
-        init(_ report: SemanticReport, touched: Set<String> = []) {
+        init(_ report: SemanticReport, touched: Set<Version> = []) {
             (self.report, self.touched) = (report, touched)
             var order: [String] = []
             var members: [String: [Int]] = [:]
@@ -302,13 +309,14 @@ extension Brief {
             }
             self.groups = groups.filter { !$0.isAside } + groups.filter(\.isAside)
             files = report.items.map { item in
-                var paths: [String] = []
-                var places: [String: [SemanticLocation]] = [:]
-                for place in item.related where places[place.path]?.contains(place) != true {
-                    if places[place.path] == nil { paths.append(place.path) }
-                    places[place.path, default: []].append(place)
+                var versions: [Version] = []
+                var places: [Version: [SemanticLocation]] = [:]
+                for place in item.related {
+                    let version = Version(place)
+                    if places[version] == nil { versions.append(version) }
+                    if places[version]?.contains(place) != true { places[version, default: []].append(place) }
                 }
-                return paths.map { File(path: $0, places: places[$0] ?? []) }
+                return versions.map { File(version: $0, places: places[$0] ?? []) }
             }
         }
 
@@ -336,6 +344,10 @@ extension Brief {
             }
         }
     }
+}
+
+extension Brief.Version {
+    init(_ place: SemanticLocation) { self.init(path: place.path, side: place.side) }
 }
 
 extension Diff {
@@ -469,7 +481,7 @@ private struct Compositor {
         let places = Set(items.flatMap(\.related))
         if kind == .api, !places.isEmpty {
             let files = Subject.count(Set(places.map(\.path)).count, "file")
-            words.add("\(Subject.count(places.count, "caller")) in \(files)", .figure, .secondary, gap: 14)
+            words.add("\(Subject.count(places.count, "possible reference")) in \(files)", .figure, .secondary, gap: 14)
         }
         return words.setting
     }
@@ -508,7 +520,7 @@ private struct Compositor {
         var detail = item.detail
         if detail.isEmpty, item.action == .missing, before.isEmpty, after.isEmpty { detail = "Missing" }
         if detail.isEmpty, kind == .api, !item.related.isEmpty {
-            detail = Subject.count(Set(item.related).count, "caller")
+            detail = Subject.count(Set(item.related).count, "possible reference")
         }
         let isUrgent = item.level != .normal || item.action == .missing
         words.add(
@@ -519,10 +531,11 @@ private struct Compositor {
 
     private func place(_ file: Brief.Source.File) -> Brief.Setting {
         var words = words(from: Brief.left + fonts.indent, top: 2, bottom: 2)
-        let name = (file.path as NSString).lastPathComponent
-        let folder = String(file.path.dropLast(name.count))
+        let path = file.version.path
+        let name = (path as NSString).lastPathComponent
+        let folder = String(path.dropLast(name.count))
         let room = (right - Brief.left - fonts.indent) * 0.7
-        let isWide = Brief.width(of: file.path, fonts.plain) <= room
+        let isWide = Brief.width(of: path, fonts.plain) <= room
         words.add(isWide ? folder : folder.isEmpty ? "" : "…/", .plain, .secondary)
         words.add(name, .plain, .text)
         let shown = file.places.count > 9 ? 8 : file.places.count
@@ -532,7 +545,8 @@ private struct Compositor {
         if file.places.count > shown {
             words.add("\((file.places.count - shown).formatted()) more", .figure, .secondary, gap: 8)
         }
-        if source.touched.contains(file.path) { words.add("Also changed", .plain, .faint, gap: 14) }
+        if file.version.side == .left { words.add("Old version", .plain, .faint, gap: 14) }
+        if source.touched.contains(file.version) { words.add("Also changed", .plain, .faint, gap: 14) }
         return words.setting
     }
 

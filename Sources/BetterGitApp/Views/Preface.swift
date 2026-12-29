@@ -165,7 +165,7 @@ struct Preface: View {
                 if tree.isDetached { SHA(sha: tree.sha) }
                 if let base { Text("Compared with \(base)") }
             }
-        case .file: EmptyView()
+        case .file, .saved: EmptyView()
         }
     }
 

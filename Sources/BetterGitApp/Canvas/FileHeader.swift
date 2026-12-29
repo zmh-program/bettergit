@@ -115,7 +115,7 @@ final class FileHeader: NSView {
             open: block.openThreads, isCollapsed: block.isCollapsed,
             isExpanded: block.isFullyRevealed, isPinned: isPinned, canExpand: block.canExpand,
             isQuiet: isQuiet, isViewed: isViewed,
-            isRendered: block.hasFaces ? block.isRendered || block.isBrief : nil, hasMeaning: block.report != nil,
+            isRendered: block.hasFaces ? block.isRendered || block.isBrief : nil, hasMeaning: block.hasMeaning,
             isBare: block.isBare
         )
         guard content != self.content else { return }

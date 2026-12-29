@@ -20,13 +20,14 @@ struct Fixture: Backend {
     var logo: @Sendable (Repository) async -> ProjectLogo? = { _ in nil }
     var usage: @Sendable (Worktree) async throws -> StorageUsage = { _ in StorageUsage(bytes: [:]) }
     var snapshot: @Sendable (String) async throws -> Int64 = { _ in 0 }
-    var patch: @Sendable (Change) -> String = { "@@ -1,2 +1,2 @@\n same\n-old \($0.path)\n+new \($0.path)\n" }
+    var patch: @Sendable (Change) async -> String = { "@@ -1,2 +1,2 @@\n same\n-old \($0.path)\n+new \($0.path)\n" }
     var portrait: @Sendable (String, String?) async -> Data? = { _, _ in nil }
     var look: @Sendable (Change, Side) async throws -> PreviewFile = { _, _ in throw Failure() }
     var glance: @Sendable (String, String) async throws -> PreviewFile = { _, _ in throw Failure() }
     var text: @Sendable (String, String) async throws -> Document = {
         Document(text: "\($0) at \($1)", binary: false, truncated: false)
     }
+    var version: @Sendable (Change, Side) async throws -> Document = { _, _ in throw Failure() }
     var remembered: @Sendable (InsightRequest) -> Insight? = { _ in nil }
     var answer: @Sendable (InsightRequest, Bool) async throws -> Insight = { _, _ in throw Failure() }
     var meaning: @Sendable (Change) async throws -> SemanticReport? = { _ in nil }
@@ -45,6 +46,9 @@ struct Fixture: Backend {
     func file(_ repo: Repository, ref: String, path: String) async throws -> Document {
         try await text(path, ref)
     }
+    func file(_ set: ChangeSet, _ change: Change, side: Side) async throws -> Document {
+        try await version(change, side)
+    }
     func preview(_ repo: Repository, ref: String, path: String) async throws -> PreviewFile {
         try await glance(path, ref)
     }
@@ -62,7 +66,7 @@ struct Fixture: Backend {
         try await compare(comparison)
     }
     func diff(_ set: ChangeSet, _ change: Change, context: Int) async throws -> Document {
-        Document(text: patch(change), binary: false, truncated: false)
+        Document(text: await patch(change), binary: false, truncated: false)
     }
     func semantics(_ set: ChangeSet, _ change: Change) async throws -> SemanticReport? { try await meaning(change) }
     func avatar(for login: String, url: String?) async -> Data? { await portrait(login, url) }
@@ -111,6 +115,10 @@ extension Change {
 extension ChangeSet {
     static func fixture(_ changes: [Change], head: String = "head") -> ChangeSet {
         ChangeSet(base: "base", head: head, changes: changes, warning: nil, directory: "/fixture", working: false)
+    }
+
+    static func working(_ changes: [Change], in directory: String = "/fixture") -> ChangeSet {
+        ChangeSet(base: "base", head: "", changes: changes, warning: nil, directory: directory, working: true)
     }
 }
 

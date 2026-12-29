@@ -5,6 +5,9 @@ import Foundation
 final class Block: Identifiable {
     enum Face { case rendered, source }
 
+    // How much of the file the reader has in front of them: none of it, some of its lines, or its beginning.
+    enum Sight { case none, lines, opening }
+
     enum Content: Sendable {
         case loading
         case ready(Diff)
@@ -28,14 +31,17 @@ final class Block: Identifiable {
     var readsMeaning = true {
         didSet {
             guard readsMeaning != oldValue else { return }
+            if readsMeaning { (keepsLines, isWaiting) = (false, false) }
             layout = nil
             settleFold()
         }
     }
     // Whether it was asked what this version of the change means. Files that cannot be asked about count as told.
     var isStudied = true
-    // Whether lines of the file have been in sight.
-    var isSeen = false
+    private(set) var sight = Sight.none
+    // When what there is to read was first drawn. What comes up within a glance of that was not read yet.
+    var seen: TimeInterval?
+    static let glance = 0.05
     private var source: Brief.Source?
     // The lines behind each entry of the report.
     private var entries: [Range<Int>?] = []
@@ -43,6 +49,11 @@ final class Block: Identifiable {
     private var brief: Brief?
     private var briefMetrics: Metrics?
     private var keepsLines = false
+    // What the change means came while the beginning of the file was being read. It is one press away until it can
+    // come up without moving anything in sight.
+    private var isWaiting = false
+    // What was said is about lines that are gone, and a new answer is on its way.
+    private var isRenewing = false
     var isDeveloping = false
     // When the reader first saw that there is nothing to show yet.
     var awaited: TimeInterval?
@@ -62,15 +73,22 @@ final class Block: Identifiable {
     private var annotationAnchors: [Int: [Int]] = [:]
     private var annotationHeights: [ReviewSegment.Place: CGFloat] = [:]
     private(set) var threadHeights: [String: CGFloat] = [:]
-    var isCollapsed = false { didSet { isSettled = true } }
+    var isCollapsed = false {
+        didSet {
+            isSettled = true
+            guard isCollapsed != oldValue else { return }
+            seen = nil
+            // Whoever opens the file asks for everything there is to it.
+            if isWaiting { (isWaiting, layout) = (false, nil) }
+        }
+    }
     // What decides how a file opens, until somebody folds or opens it.
     private let startsFolded: Bool
     private var isSettled = false
     // Opened by hand, so it stays open although it was viewed.
     var isHeld = false
     var isRequested = false
-    var stamp: Date?
-    // The two sides the change was read from.
+    // The two sides the change was read from, or is being read from.
     var origin = ""
     var extent: CGFloat = 132
 
@@ -121,6 +139,15 @@ final class Block: Identifiable {
 
     static func name(of path: String, in owner: String) -> String { "\(owner)\n\(path)" }
 
+    // Whether the file goes by this path on a side of the comparison, which a file that is new or gone is not on.
+    func isNamed(_ path: String, _ side: Side) -> Bool {
+        guard let change else { return isFile && self.path == path }
+        switch side {
+        case .left: return ![.added, .untracked].contains(change.kind) && change.oldPath ?? self.path == path
+        case .right: return change.kind != .deleted && self.path == path
+        }
+    }
+
     var diff: Diff? { if case .ready(let diff) = content { diff } else { nil } }
     var isPending: Bool {
         if case .loading = content { return true }
@@ -152,7 +179,7 @@ final class Block: Identifiable {
         return diff != nil || isLook
     }
 
-    var hasFaces: Bool { diff != nil && (isShowable || source != nil) }
+    var hasFaces: Bool { diff != nil && (isShowable || hasMeaning) }
 
     var isRendered: Bool {
         isShowable && (isLook || (face ?? (rendersDocuments ? .rendered : .source)) == .rendered)
@@ -161,7 +188,7 @@ final class Block: Identifiable {
     func turn() {
         guard hasFaces else { return }
         face = isRendered || isBrief ? .source : .rendered
-        (keepsLines, isSettled) = (false, true)
+        (keepsLines, isWaiting, isSettled) = (false, false, true)
         threadHeights = [:]
         annotationHeights = [:]
         layout = nil
@@ -171,28 +198,62 @@ final class Block: Identifiable {
     // MARK: What the change means
 
     var report: SemanticReport? { source?.report }
+    var hasMeaning: Bool { source != nil || isRenewing }
 
     // Whether what the change means is said above its lines or instead of them.
     var isBrief: Bool {
-        source != nil && diff != nil && (face ?? (readsMeaning ? .rendered : .source)) == .rendered
+        source != nil && diff != nil && !isWaiting && (face ?? (readsMeaning ? .rendered : .source)) == .rendered
     }
 
     // Whether the lines wait inside the entries they belong to.
     var isBare: Bool { isBrief && !keepsLines && report?.kind.isFollowed == false }
 
-    // Asks again what the change means. Until the answer is there the last one stands.
-    func restudy() { isStudied = kind != nil || change.map(SemanticDiff.supports) != true }
+    // Whether taking away what is said now would move or hide what is being read.
+    var isTelling: Bool { isBrief && !isCollapsed && (sight == .opening || sight == .lines && isBare) }
+
+    private var isBeingRead: Bool {
+        sight != .none && seen.map { ProcessInfo.processInfo.systemUptime - $0 > Self.glance } == true
+    }
+
+    // Asks again what the change means. Until the answer is there the last one stands, unless there can be none.
+    func restudy() {
+        isStudied = kind != nil || change.map(SemanticDiff.supports) != true
+        if isStudied { receive(nil) }
+    }
 
     // Tells whether this is news.
-    @discardableResult func receive(_ report: SemanticReport?, touched: Set<String> = []) -> Bool {
-        guard report != self.report || touched != source?.touched ?? [] else { return false }
-        // Lines that are being read stay where they are. What they mean joins them from above.
-        if source == nil { keepsLines = isSeen && !isCollapsed }
+    @discardableResult func receive(_ report: SemanticReport?, touched: Set<Brief.Version> = []) -> Bool {
+        let wasRenewing = isRenewing
+        isRenewing = false
+        guard report != self.report || touched != source?.touched ?? [] else { return wasRenewing }
+        // Lines that are being read stay, and stay where they are, unless this is what was asked for by hand. What
+        // they mean joins them from above, as soon as the place where it does is out of sight.
+        if source == nil {
+            let isKept = isBeingRead && face != .rendered
+            (keepsLines, isWaiting) = (isKept && !isCollapsed, isKept && sight == .opening)
+        }
         source = report.map { Brief.Source($0, touched: touched) }
         locateEntries()
         layout = nil
         settleFold()
         return true
+    }
+
+    // Lets go of what was said about other lines. The way back to it stays while a new answer is on its way.
+    func forget(isRenewing: Bool) {
+        let isLasting = isRenewing && hasMeaning
+        receive(nil)
+        self.isRenewing = isLasting
+    }
+
+    // Takes note of how much of the file is in sight. Returns whether that lets something come up that waited.
+    func come(into sight: Sight) -> Bool {
+        self.sight = sight
+        guard isWaiting, sight != .opening else { return false }
+        isWaiting = false
+        layout = nil
+        settleFold()
+        return isBrief
     }
 
     private func locateEntries() {
@@ -290,7 +351,15 @@ final class Block: Identifiable {
         show(preview)
     }
 
+    // Whether these are the lines that are shown already, so that everything said and opened around them still holds.
+    func holds(_ content: Content) -> Bool {
+        guard kind == nil, let diff, case .ready(let other) = content else { return false }
+        return diff.reads(like: other)
+    }
+
     func show(_ content: Content) {
+        // Lines that take the place of what they mean were not read yet.
+        if isBrief { seen = nil }
         self.content = content
         revealed = []
         choices = [:]

@@ -43,6 +43,10 @@ final class Canvas: NSView {
     private var positions: [Reading: Position] = [:]
     private var isScheduled = false
     private var pending = Position()
+    // Where the view stood when the code was last arranged, and the version of the file that its line is counted in.
+    private var rest: (place: Position, diff: Int?)?
+    // The files that were told that they are in sight.
+    private var noticed: [Block] = []
     private var viewport: CGFloat = 0
     // Shaping every file again takes longer than a frame in a large change. While the width changes, only what is
     // in sight gets its new shape. The rest follows in small steps once the width has come to rest.
@@ -116,6 +120,8 @@ final class Canvas: NSView {
             positions[current.reading] = position()
             current.suspend()
         }
+        for block in noticed { _ = block.come(into: .none) }
+        (noticed, rest) = ([], nil)
         glide = nil
         endSelectionDrag()
         self.book = book
@@ -264,7 +270,7 @@ final class Canvas: NSView {
         reckon(after: .milliseconds(120))
         holdMatch()
         if case .blocks = update, let book {
-            let place = position()
+            let place = standing
             blocks = book.flow(sieve)
             release(blocks)
             hoveredFact = nil
@@ -335,9 +341,19 @@ final class Canvas: NSView {
         if viewed.contains(block) { block.isCollapsed = true }
     }
 
+    // Where the reader is, by the line that was in sight last. What a change means can have come in above that line, or
+    // gone from there, since the code was laid out.
+    private var standing: Position {
+        guard let rest, rest.place.top == visible.minY, rest.place.line != nil,
+            let block = blocks.first(where: { $0.id == rest.place.block }), !block.isRendered, !block.isCollapsed,
+            block.diff?.id == rest.diff, let line = rest.place.line, block.layout(metrics)?.row(of: line) != nil
+        else { return position() }
+        return rest.place
+    }
+
     private func settle() {
         isScheduled = false
-        relayout(keeping: position())
+        relayout(keeping: standing)
         resolveSegment()
         resolvePlace()
         if !search.query.isEmpty { runSearch() }
@@ -517,8 +533,12 @@ final class Canvas: NSView {
         guard metrics.width > 0 else { return }
         let place = position()
         let visible = visible
+        rest = (place, blocks[safe: block(at: visible.minY)]?.diff?.id)
         // Hosted views are measured as they come near. A new height moves everything below, so the pass starts over.
-        if placeCovers(near: visible) || placeThreads(near: visible) || isOutOfShape(in: visible) {
+        // The same goes for what files held back while they were being read.
+        if placeCovers(near: visible) || placeThreads(near: visible) || isOutOfShape(in: visible)
+            || noticeFiles(in: visible)
+        {
             return relayout(keeping: place)
         }
         placePlates(near: visible)
@@ -565,6 +585,23 @@ final class Canvas: NSView {
             // coming into sight.
             DispatchQueue.main.async { [weak self] in self?.onScroll?(isPast) }
         }
+    }
+
+    // Tells the files how much of them is in sight. Returns whether one of them changed its shape for that, which it
+    // only does where nothing in sight moves.
+    private func noticeFiles(in visible: NSRect) -> Bool {
+        let files = blocks(in: visible).filter { blocks[$0].isFile }
+        var isReshaped = false
+        for block in noticed where !files.contains(where: { blocks[$0] === block }) {
+            if block.come(into: .none) { isReshaped = true }
+        }
+        for index in files {
+            let start = tops[index] + Metrics.header
+            let sight: Block.Sight = visible.minY > start ? .lines : start < visible.maxY ? .opening : .none
+            if blocks[index].come(into: sight) { isReshaped = true }
+        }
+        noticed = files.map { blocks[$0] }
+        return isReshaped
     }
 
     // Under the title of a part, what is read is its first file.
