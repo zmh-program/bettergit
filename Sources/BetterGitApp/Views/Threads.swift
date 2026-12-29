@@ -42,8 +42,7 @@ struct CommentView: View {
                 if let verdict {
                     Text(verdict.title).font(.system(size: 13, weight: .medium)).foregroundStyle(verdict.color)
                 }
-                Text(comment.date.age).time().font(.system(size: 13))
-                    .help(comment.date.formatted(date: .long, time: .shortened))
+                TimeLabel(date: comment.date).font(.system(size: 13))
                 Spacer(minLength: 0)
             }
             if !comment.body.isEmpty {

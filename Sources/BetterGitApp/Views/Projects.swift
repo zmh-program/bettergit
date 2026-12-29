@@ -144,8 +144,7 @@ struct ProjectChooser: View {
                 }
                 Spacer(minLength: 8)
                 if let active = item.active {
-                    Text(active.age).time().font(.system(size: 12.5)).monospacedDigit()
-                        .help("Last activity \(active.formatted(date: .abbreviated, time: .shortened))")
+                    TimeLabel(date: active, note: "Last activity").font(.system(size: 12.5)).monospacedDigit()
                 }
             }
             .padding(.horizontal, 12)

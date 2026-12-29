@@ -311,11 +311,16 @@ private struct EntryList: View {
     static func pull(_ subject: Subject, _ pr: PullRequest, project: String?, reviewed: String?, face: Face) -> Row {
         var details = [Piece.avatar(pr.author, face)]
         if let project { details.append(Piece(text: project, font: small)) }
-        details += [Piece(text: "#\(pr.number)", color: Theme.faint, font: small), .time(pr.updated)]
+        // The number can go where there is little room. The reader names it too.
+        details.append(Piece(text: "#\(pr.number)", color: Theme.faint, font: small, isOptional: true))
+        details += Piece.time(pr.updated.moment)
         if reviewed == pr.head {
             details.append(Piece(symbol: "checkmark", font: .systemFont(ofSize: 10, weight: .semibold)))
         } else if reviewed != nil {
-            details.append(Piece(text: "Updated", color: Theme.attention, font: small))
+            details.append(
+                Piece(
+                    text: "Updated", color: Theme.attention, font: small, substitute: "arrow.trianglehead.clockwise",
+                    help: "Updated since your last review"))
         }
         return Row(
             id: subject.item, title: Piece(text: pr.title, color: Theme.text, font: strong), lines: 2,
@@ -332,7 +337,7 @@ private struct EntryList: View {
                     text: String($0), color: Theme.faint,
                     font: .monospacedDigitSystemFont(ofSize: 11.5, weight: .medium))
             }, iconWidth: 14,
-            details: [Piece(text: commit.author, font: small), .time(commit.date)],
+            details: [Piece(text: commit.author, font: small)] + Piece.time(commit.date.moment),
             trailing: [Piece(text: String(commit.sha.prefix(7)), color: Theme.faint, font: hash)], help: commit.subject
         )
     }

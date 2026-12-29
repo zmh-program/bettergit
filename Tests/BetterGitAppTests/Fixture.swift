@@ -88,11 +88,13 @@ extension Repository {
 }
 
 extension PullRequest {
-    static func fixture(_ number: Int, head: String? = nil, in slug: String = "test/one") -> PullRequest {
+    static func fixture(
+        _ number: Int, head: String? = nil, in slug: String = "test/one", updated: Date? = nil
+    ) -> PullRequest {
         PullRequest(
             slug: slug, number: number, title: "Pull \(number)", author: "reader", state: "OPEN", body: "",
             draft: false,
-            updated: Date(timeIntervalSince1970: Double(1_000_000 - number)), base: "base",
+            updated: updated ?? Date(timeIntervalSince1970: Double(1_000_000 - number)), base: "base",
             head: head ?? "head-\(number)", baseBranch: "main",
             headBranch: "topic-\(number)", additions: 1, deletions: 1, changedFiles: 1, commentCount: 0)
     }

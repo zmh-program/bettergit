@@ -9,17 +9,37 @@ struct Row: Identifiable, Equatable {
         var mark: ReaderMark?
         var color = Theme.secondary
         var font = NSFont.systemFont(ofSize: 12.5)
+        // Goes where there is no room for it.
         var isOptional = false
+        // Stays whole, however little room there is.
+        var isFirm = false
+        // What takes the place of the text where there is no room for that: a symbol, or fewer characters.
+        var substitute: String?
+        var short = ""
         var isTile = false
         var emblem: Emblem?
         // Stands for a person. The text is their letter, for when there is no picture of them.
         var face: Face?
         // What the piece says about itself under the pointer.
         var help = ""
+        // What is read out in place of a text that is short for something.
+        var spoken = ""
 
         var isText: Bool { symbol == nil && glyph == nil && mark == nil && !isTile && face == nil }
+        var canShorten: Bool { isText && !isFirm && !isOptional }
         // A picture is read out as the name it stands for.
-        var label: String { mark?.label ?? (face == nil ? text : help) }
+        var label: String { mark?.label ?? (!spoken.isEmpty ? spoken : face == nil ? text : help) }
+
+        var compact: Piece {
+            if let substitute {
+                return Piece(
+                    symbol: substitute, color: color, font: .systemFont(ofSize: 10, weight: .semibold), help: help)
+            }
+            guard !short.isEmpty else { return self }
+            var piece = self
+            (piece.text, piece.short, piece.help) = (short, "", help.isEmpty ? text : help)
+            return piece
+        }
 
         static func avatar(_ name: String, _ face: Face) -> Piece {
             Piece(
@@ -27,12 +47,18 @@ struct Row: Identifiable, Equatable {
                 font: .systemFont(ofSize: 9, weight: .semibold), face: face, help: name)
         }
 
-        // The time says the most about a row after its title, so it is the strongest of the details. The pointer
-        // gets the full date.
-        static func time(_ date: Date, size: CGFloat = 12.5) -> Piece {
-            Piece(
-                text: date.age, color: Theme.text, font: .systemFont(ofSize: size, weight: .bold),
-                help: date.formatted(date: .long, time: .shortened))
+        // The day says the most about a row after its title, so it is the strongest of the details. How long ago that
+        // was stands quietly next to it. The pointer gets the full date from both.
+        static func time(_ moment: Moment) -> [Piece] {
+            var pieces = [
+                Piece(
+                    text: moment.day, color: Theme.text, font: .systemFont(ofSize: 12.5, weight: .bold), isFirm: true,
+                    help: moment.full, spoken: moment.full)
+            ]
+            if let age = moment.age {
+                pieces.append(Piece(text: age, isFirm: true, help: moment.full, spoken: moment.distance ?? ""))
+            }
+            return pieces
         }
     }
 
@@ -71,12 +97,14 @@ struct Row: Identifiable, Equatable {
     }
 
     static func delta(_ additions: Int, _ deletions: Int) -> [Piece] {
-        let font = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium)
-        return [
-            Piece(text: "+\(additions.grouped)", color: Theme.added, font: font),
-            Piece(text: "−\(deletions.grouped)", color: Theme.removed, font: font),
-        ]
-        .filter { $0.text.count > 2 || !$0.text.hasSuffix("0") }
+        func piece(_ sign: String, _ count: Int, _ color: NSColor) -> Piece {
+            Piece(
+                text: sign + count.grouped, color: color,
+                font: .monospacedDigitSystemFont(ofSize: 12, weight: .medium),
+                short: count > 999 ? sign + count.rough : "")
+        }
+        return [piece("+", additions, Theme.added), piece("−", deletions, Theme.removed)]
+            .filter { $0.text.count > 2 || !$0.text.hasSuffix("0") }
     }
 }
 
@@ -190,6 +218,9 @@ final class ListView: NSView, NSViewToolTipOwner {
     private static let glyph: CGFloat = 16
     private static let avatar: CGFloat = 16
     private static let meter: CGFloat = 16
+    // As much of a name as it takes to tell it from the others, and as little as is worth showing.
+    private static let legible: CGFloat = 40
+    private static let least: CGFloat = 24
     private static let lifted = NSColor(light: 0xFFFFFF, dark: 0x3A3A3E)
     private static let reading: CGFloat = 66
     private static let figures = NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .regular)
@@ -686,33 +717,61 @@ final class ListView: NSView, NSViewToolTipOwner {
         return areas.filter { $0.width > 0 && $0.height > 0 }
     }
 
-    // The details of a row that explain themselves, where they stand on its lower line.
+    // The pieces that explain themselves, where they stand on the lower line of a row.
     private func spans(inRow index: Int) -> [(piece: Row.Piece, frame: NSRect)] {
         let row = rows[index]
         guard !row.details.isEmpty, size.width > 0 else { return [] }
         var frame = frame(of: index).insetBy(dx: inset + Self.padding, dy: 0)
         if row.meter != nil { frame.size.height -= Self.meter }
-        return details(of: row, in: frame).filter { !$0.piece.help.isEmpty }.map {
+        let foot = foot(of: row, in: frame)
+        return (foot.details + foot.trailing).filter { !$0.piece.help.isEmpty }.map {
             ($0.piece, NSRect(x: $0.x, y: frame.maxY - 27, width: $0.room, height: 20))
         }
     }
 
-    // Where the details stand between the icon and what trails the row. When they do not fit, the ones that can be
-    // spared go, and the first one made of words gives way to the rest.
-    private func details(of row: Row, in frame: NSRect) -> [(piece: Row.Piece, x: CGFloat, room: CGFloat)] {
+    // A piece where it stands on the lower line of a row.
+    struct Spot {
+        let piece: Row.Piece
+        let x, room: CGFloat
+        var end: CGFloat { x + room }
+    }
+
+    // The lower line of a row: the details after the icon, and at the far end what trails the row. The details never
+    // reach that. Where there is not enough room, what says the least gives way first, and only as far as it has to.
+    // Words turn into symbols, the number goes, counts are rounded, and a name loses its end, or goes when next to
+    // nothing would be left of it. The day and its age stay whole.
+    func foot(of row: Row, in frame: NSRect) -> (details: [Spot], trailing: [Spot]) {
         var left = frame.minX + row.indent + (row.icon == nil ? 0 : row.iconWidth + 8)
-        let right = frame.maxX - row.trailing.reduce(0) { $0 + width($1) + 6 } - (row.trailing.isEmpty ? 0 : 4)
-        var pieces = row.details
-        func total() -> CGFloat { pieces.reduce(0) { $0 + width($1) } + 7 * CGFloat(max(pieces.count - 1, 0)) }
-        if total() > right - left { pieces.removeAll(where: \.isOptional) }
-        let excess = max(0, total() - (right - left))
-        let yielding = pieces.firstIndex(where: \.isText)
-        return pieces.enumerated().map { index, piece in
-            let full = width(piece)
-            let room = index == yielding ? max(full - excess, 12) : full
-            defer { left += room + 7 }
-            return (piece, left, room)
+        var right = frame.maxX
+        let limit = right - left
+        var (details, trailing) = (row.details, row.trailing)
+        func length(_ pieces: [Row.Piece], _ gap: CGFloat) -> CGFloat {
+            pieces.reduce(0) { $0 + width($1) } + gap * CGFloat(max(pieces.count - 1, 0))
         }
+        // How much room is missing when the name is cut to a width.
+        func lack(_ cut: CGFloat = .infinity) -> CGFloat {
+            let name = details.first(where: \.canShorten).map(width) ?? 0
+            return length(details, 7) + (trailing.isEmpty ? 0 : 10 + length(trailing, 6)) - limit - max(0, name - cut)
+        }
+        if lack() > 0 { details = details.map(\.compact) }
+        if lack(Self.legible) > 0 { details.removeAll(where: \.isOptional) }
+        if lack(Self.legible) > 0 { trailing = trailing.map(\.compact) }
+        if lack(Self.least) > 0, let name = details.firstIndex(where: \.canShorten) { details.remove(at: name) }
+        while lack(Self.least) > 0, let last = details.lastIndex(where: { !$0.isFirm }) { details.remove(at: last) }
+
+        let excess = max(0, lack())
+        let name = details.firstIndex(where: \.canShorten)
+        let spots = details.enumerated().map { index, piece in
+            let room = width(piece) - (index == name ? excess : 0)
+            defer { left += room + 7 }
+            return Spot(piece: piece, x: left, room: room)
+        }
+        let ends = trailing.reversed().map { piece in
+            let room = width(piece)
+            defer { right -= room + 6 }
+            return Spot(piece: piece, x: right - room, room: room)
+        }
+        return (spots, ends.reversed())
     }
 
     override func accessibilityChildren() -> [Any]? {
@@ -880,18 +939,17 @@ final class ListView: NSView, NSViewToolTipOwner {
             draw(icon, at: left + (row.iconWidth - width(icon)) / 2, baseline: baseline, center: center, context)
             left += row.iconWidth + 8
         }
-        let below = pixel(frame.maxY - 17 + NSFont.systemFont(ofSize: 12.5).capHeight / 2)
         var right = frame.maxX
-        for piece in row.trailing.reversed() {
-            right -= width(piece)
-            draw(
-                piece, at: right, baseline: isTall ? below : baseline, center: isTall ? frame.maxY - 17 : center,
-                context)
-            right -= 6
+        if !isTall, !row.trailing.isEmpty {
+            for piece in row.trailing.reversed() {
+                right -= width(piece)
+                draw(piece, at: right, baseline: baseline, center: center, context)
+                right -= 6
+            }
+            right -= 4
         }
-        if !row.trailing.isEmpty { right -= 4 }
 
-        let limit = (isTall ? frame.maxX : right) - left
+        let limit = right - left
         let title = line(row.title)
         if CTLineGetTypographicBounds(title, nil, nil, nil) <= limit {
             draw(title, x: left, baseline, context)
@@ -913,13 +971,15 @@ final class ListView: NSView, NSViewToolTipOwner {
         }
         guard isTall else { return }
 
-        for (piece, x, room) in details(of: row, in: frame) {
-            if room < width(piece) {
-                draw(
-                    truncated(line(piece), to: room, piece.text.contains("/") ? .middle : .end, piece), x: x, below,
-                    context)
+        let below = pixel(frame.maxY - 17 + NSFont.systemFont(ofSize: 12.5).capHeight / 2)
+        let foot = foot(of: row, in: frame)
+        for spot in foot.details + foot.trailing {
+            let piece = spot.piece
+            if spot.room < width(piece) {
+                let end: CTLineTruncationType = piece.text.contains("/") ? .middle : .end
+                draw(truncated(line(piece), to: spot.room, end, piece), x: spot.x, below, context)
             } else {
-                draw(piece, at: x, baseline: below, center: frame.maxY - 17, context)
+                draw(piece, at: spot.x, baseline: below, center: frame.maxY - 17, context)
             }
         }
     }

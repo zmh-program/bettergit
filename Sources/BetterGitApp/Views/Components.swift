@@ -360,27 +360,34 @@ struct RowBones: View {
 
 extension Int {
     var grouped: String { (-999...999).contains(self) ? String(self) : formatted() }
-}
 
-extension Date {
-    var age: String {
-        let seconds = Int(-timeIntervalSinceNow)
-        switch seconds {
-        case ..<60: return "now"
-        case ..<3600: return "\(seconds / 60)m"
-        case ..<86_400: return "\(seconds / 3600)h"
-        case ..<604_800: return "\(seconds / 86_400)d"
-        default:
-            let isThisYear = Calendar.current.isDate(self, equalTo: .now, toGranularity: .year)
-            return formatted(
-                isThisYear ? .dateTime.month(.abbreviated).day() : .dateTime.month(.abbreviated).day().year())
-        }
+    // About as much, for where there is no room for every digit: 1.2k, 11k, 3M.
+    var rough: String {
+        let size = abs(self)
+        guard size > 999 else { return String(self) }
+        let (value, unit) = size < 999_500 ? (Double(self) / 1_000, "k") : (Double(self) / 1_000_000, "M")
+        let places = abs(value) < 9.95 ? 1 : 0
+        return value.formatted(.number.precision(.fractionLength(0...places))) + unit
     }
 }
 
-extension Text {
-    // A time says the most after the title it stands under, so it is the strongest of the details around it.
-    func time() -> Text { foregroundStyle(Color.ink).fontWeight(.bold) }
+// A time says the most after the title it stands under, so the day is the strongest of the details around it. How long
+// ago that was stands quietly next to it.
+struct TimeLabel: View {
+    let date: Date
+    var note = ""
+
+    var body: some View {
+        let moment = date.moment
+        HStack(spacing: 6) {
+            Text(moment.day).fontWeight(.bold).foregroundStyle(Color.ink)
+            if let age = moment.age { Text(age).foregroundStyle(Color.muted) }
+        }
+        .lineLimit(1).fixedSize()
+        .help(note.isEmpty ? moment.full : "\(note) \(moment.full)")
+        .accessibilityElement()
+        .accessibilityLabel([note, moment.full, moment.distance ?? ""].filter { !$0.isEmpty }.joined(separator: ", "))
+    }
 }
 
 extension URL {

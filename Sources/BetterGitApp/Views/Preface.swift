@@ -137,7 +137,7 @@ struct Preface: View {
         case .pull(_, .commit(let commit)), .commit(let commit):
             Flow(spacing: 8) {
                 Text(commit.author)
-                Text(commit.date.formatted(date: .abbreviated, time: .shortened)).time()
+                TimeLabel(date: commit.date)
                 SHA(sha: commit.sha)
             }
         case .pull(_, .span(let commits)), .span(let commits):
@@ -155,7 +155,7 @@ struct Preface: View {
                 Text(verbatim: "#\(pr.number)")
                 Avatar(name: pr.author, address: pr.avatarURL, size: 18)
                 Label("\(pr.headBranch) → \(pr.baseBranch)", systemImage: "arrow.triangle.branch").labelStyle(.compact)
-                Text(pr.updated.age).time().help(pr.updated.formatted(date: .long, time: .shortened))
+                TimeLabel(date: pr.updated)
                 if case .since(let sha) = scope { Text("Since \(sha.prefix(7))").foregroundStyle(Color.ink) }
             }
         case .branch(_, let base): Text("Changes that are not in \(base)")
