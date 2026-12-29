@@ -172,3 +172,38 @@ func answering(after delay: @escaping @Sendable (Int) -> Duration) -> Fixture {
     while !isReached(), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(2)) }
     try #require(isReached())
 }
+
+// Where the reader is, with midnights and a language of its own.
+struct Place {
+    var calendar = Calendar(identifier: .gregorian)
+    let locale: Locale
+
+    init(_ zone: String = "Europe/Zurich", locale: String = "en_US") throws {
+        self.locale = Locale(identifier: locale)
+        calendar.timeZone = try #require(TimeZone(identifier: zone))
+    }
+
+    func date(_ year: Int, _ month: Int, _ day: Int, _ hour: Int = 12, _ minute: Int = 0) throws -> Date {
+        try #require(
+            calendar.date(from: DateComponents(year: year, month: month, day: day, hour: hour, minute: minute)))
+    }
+
+    func moment(_ date: Date, at now: Date) -> Moment { Moment(date, now: now, calendar: calendar, locale: locale) }
+
+    @MainActor func timekeeper(_ watch: Watch, _ center: NotificationCenter = NotificationCenter()) -> Timekeeper {
+        Timekeeper(center, calendar: calendar, locale: locale) { watch.look() }
+    }
+}
+
+// Stands still until it is set, and knows how often it was looked at.
+@MainActor final class Watch {
+    var time: Date
+    private(set) var looks = 0
+
+    init(_ time: Date) { self.time = time }
+
+    func look() -> Date {
+        looks += 1
+        return time
+    }
+}

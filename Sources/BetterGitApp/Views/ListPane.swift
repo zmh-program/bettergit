@@ -313,7 +313,7 @@ private struct EntryList: View {
         if let project { details.append(Piece(text: project, font: small)) }
         // The number can go where there is little room. The reader names it too.
         details.append(Piece(text: "#\(pr.number)", color: Theme.faint, font: small, isOptional: true))
-        details += Piece.time(pr.updated.moment)
+        details.append(Piece.time(pr.updated))
         if reviewed == pr.head {
             details.append(Piece(symbol: "checkmark", font: .systemFont(ofSize: 10, weight: .semibold)))
         } else if reviewed != nil {
@@ -337,7 +337,7 @@ private struct EntryList: View {
                     text: String($0), color: Theme.faint,
                     font: .monospacedDigitSystemFont(ofSize: 11.5, weight: .medium))
             }, iconWidth: 14,
-            details: [Piece(text: commit.author, font: small)] + Piece.time(commit.date.moment),
+            details: [Piece(text: commit.author, font: small), Piece.time(commit.date)],
             trailing: [Piece(text: String(commit.sha.prefix(7)), color: Theme.faint, font: hash)], help: commit.subject
         )
     }

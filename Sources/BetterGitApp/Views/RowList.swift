@@ -1,9 +1,12 @@
 import AppKit
+import Observation
 import SwiftUI
 
 struct Row: Identifiable, Equatable {
     struct Piece: Hashable {
         var text = ""
+        // Stands for a time. It is put into words where it is shown, as those do not hold for long.
+        var date: Date?
         var symbol: String?
         var glyph: Glyph?
         var mark: ReaderMark?
@@ -22,13 +25,12 @@ struct Row: Identifiable, Equatable {
         var face: Face?
         // What the piece says about itself under the pointer.
         var help = ""
-        // What is read out in place of a text that is short for something.
-        var spoken = ""
 
         var isText: Bool { symbol == nil && glyph == nil && mark == nil && !isTile && face == nil }
         var canShorten: Bool { isText && !isFirm && !isOptional }
         // A picture is read out as the name it stands for.
-        var label: String { mark?.label ?? (!spoken.isEmpty ? spoken : face == nil ? text : help) }
+        var label: String { mark?.label ?? date?.spoken ?? (face == nil ? text : help) }
+        var note: String { date?.full ?? help }
 
         var compact: Piece {
             if let substitute {
@@ -47,18 +49,9 @@ struct Row: Identifiable, Equatable {
                 font: .systemFont(ofSize: 9, weight: .semibold), face: face, help: name)
         }
 
-        // The day says the most about a row after its title, so it is the strongest of the details. How long ago that
-        // was stands quietly next to it. The pointer gets the full date from both.
-        static func time(_ moment: Moment) -> [Piece] {
-            var pieces = [
-                Piece(
-                    text: moment.day, color: Theme.text, font: .systemFont(ofSize: 12.5, weight: .bold), isFirm: true,
-                    help: moment.full, spoken: moment.full)
-            ]
-            if let age = moment.age {
-                pieces.append(Piece(text: age, isFirm: true, help: moment.full, spoken: moment.distance ?? ""))
-            }
-            return pieces
+        // A time says the most about a row after its title, so it is the strongest of the details.
+        static func time(_ date: Date) -> Piece {
+            Piece(date: date, color: Theme.text, font: .systemFont(ofSize: 12.5, weight: .bold), isFirm: true)
         }
     }
 
@@ -89,6 +82,11 @@ struct Row: Identifiable, Equatable {
     var isMovable = false
     var meter: Meter?
     var help = ""
+
+    var label: String {
+        (([title] + details + trailing).map(\.label) + [icon?.mark?.label ?? "", meter?.label ?? ""])
+            .filter { !$0.isEmpty }.joined(separator: ", ")
+    }
 
     static func caption(_ text: String, above id: String) -> Row {
         Row(
@@ -241,7 +239,10 @@ final class ListView: NSView, NSViewToolTipOwner {
     private var areElementsCurrent = false
     private var lines: [Row.Piece: CTLine] = [:]
     private var images: [Row.Piece: NSImage] = [:]
+    // Whether the times drawn last still hold, or the list waits to be drawn again.
+    private(set) var isFollowingTime = false
 
+    var timekeeper = Timekeeper.shared
     var inset: CGFloat = 8
     var isEnabled = true {
         didSet {
@@ -696,7 +697,7 @@ final class ListView: NSView, NSViewToolTipOwner {
     ) -> String {
         guard let index = index(at: point.y) else { return "" }
         let span = spans(inRow: index).first { $0.frame.contains(point) }
-        return span?.piece.help ?? rows[index].help
+        return span?.piece.note ?? rows[index].help
     }
 
     // A detail that has something of its own to say gets its own area. Around those, the row speaks.
@@ -724,7 +725,7 @@ final class ListView: NSView, NSViewToolTipOwner {
         var frame = frame(of: index).insetBy(dx: inset + Self.padding, dy: 0)
         if row.meter != nil { frame.size.height -= Self.meter }
         let foot = foot(of: row, in: frame)
-        return (foot.details + foot.trailing).filter { !$0.piece.help.isEmpty }.map {
+        return (foot.details + foot.trailing).filter { !$0.piece.note.isEmpty }.map {
             ($0.piece, NSRect(x: $0.x, y: frame.maxY - 27, width: $0.room, height: 20))
         }
     }
@@ -739,12 +740,12 @@ final class ListView: NSView, NSViewToolTipOwner {
     // The lower line of a row: the details after the icon, and at the far end what trails the row. The details never
     // reach that. Where there is not enough room, what says the least gives way first, and only as far as it has to.
     // Words turn into symbols, the number goes, counts are rounded, and a name loses its end, or goes when next to
-    // nothing would be left of it. The day and its age stay whole.
+    // nothing would be left of it. The time stays whole.
     func foot(of row: Row, in frame: NSRect) -> (details: [Spot], trailing: [Spot]) {
         var left = frame.minX + row.indent + (row.icon == nil ? 0 : row.iconWidth + 8)
         var right = frame.maxX
         let limit = right - left
-        var (details, trailing) = (row.details, row.trailing)
+        var (details, trailing) = (row.details.map(worded), row.trailing)
         func length(_ pieces: [Row.Piece], _ gap: CGFloat) -> CGFloat {
             pieces.reduce(0) { $0 + width($1) } + gap * CGFloat(max(pieces.count - 1, 0))
         }
@@ -774,22 +775,38 @@ final class ListView: NSView, NSViewToolTipOwner {
         return (spots, ends.reversed())
     }
 
+    // Only the rows in view are put into words, however long the list is. It is drawn again when one of their times is
+    // about to read differently.
+    private func worded(_ piece: Row.Piece) -> Row.Piece {
+        guard let date = piece.date else { return piece }
+        if !isFollowingTime {
+            isFollowingTime = true
+            withObservationTracking {
+                _ = timekeeper.turns
+            } onChange: { [weak self] in
+                MainActor.assumeIsolated {
+                    self?.isFollowingTime = false
+                    self?.needsDisplay = true
+                }
+            }
+        }
+        var piece = piece
+        piece.text = timekeeper.moment(of: date).text
+        return piece
+    }
+
     override func accessibilityChildren() -> [Any]? {
         if areElementsCurrent { return rows.compactMap { elements[$0.id] } }
         var current: [String: RowElement] = [:]
         for (index, row) in rows.enumerated() {
-            let element = elements[row.id] ?? RowElement(self, row.id)
+            let element = elements[row.id] ?? RowElement(self, row)
+            element.row = row
             element.setAccessibilityParent(self)
             // The parent space of an accessibility element starts at the bottom, even in a flipped view.
             var frame = frame(of: index)
             frame.origin.y = bounds.height - frame.maxY
             element.setAccessibilityFrameInParentSpace(frame)
             element.setAccessibilityRole(row.isCaption ? .staticText : .button)
-            element.setAccessibilityLabel(
-                (([row.title] + row.details + row.trailing).map(\.label) + [
-                    row.icon?.mark?.label ?? "", row.meter?.label ?? "",
-                ])
-                .filter { !$0.isEmpty }.joined(separator: ", "))
             current[row.id] = element
         }
         elements = current
@@ -819,12 +836,16 @@ final class ListView: NSView, NSViewToolTipOwner {
 
     private final class RowElement: NSAccessibilityElement {
         private weak var list: ListView?
-        private let id: String
+        var row: Row
+        private var id: String { row.id }
 
-        init(_ list: ListView, _ id: String) {
+        init(_ list: ListView, _ row: Row) {
             self.list = list
-            self.id = id
+            self.row = row
         }
+
+        // Put together when it is asked for, so that the time in it is right.
+        override func accessibilityLabel() -> String? { row.label }
 
         override func isAccessibilitySelected() -> Bool {
             MainActor.assumeIsolated { [list, id] in

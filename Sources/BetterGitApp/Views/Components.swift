@@ -371,22 +371,17 @@ extension Int {
     }
 }
 
-// A time says the most after the title it stands under, so the day is the strongest of the details around it. How long
-// ago that was stands quietly next to it.
+// A time says the most after the title it stands under, so it is the strongest of the details around it.
 struct TimeLabel: View {
     let date: Date
     var note = ""
 
     var body: some View {
-        let moment = date.moment
-        HStack(spacing: 6) {
-            Text(moment.day).fontWeight(.bold).foregroundStyle(Color.ink)
-            if let age = moment.age { Text(age).foregroundStyle(Color.muted) }
-        }
-        .lineLimit(1).fixedSize()
-        .help(note.isEmpty ? moment.full : "\(note) \(moment.full)")
-        .accessibilityElement()
-        .accessibilityLabel([note, moment.full, moment.distance ?? ""].filter { !$0.isEmpty }.joined(separator: ", "))
+        Text(Timekeeper.shared.moment(of: date).text)
+            .fontWeight(.bold).foregroundStyle(Color.ink)
+            .lineLimit(1).fixedSize()
+            .help(note.isEmpty ? date.full : "\(note) \(date.full)")
+            .accessibilityLabel(note.isEmpty ? date.spoken : "\(note), \(date.spoken)")
     }
 }
 
