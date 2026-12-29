@@ -33,9 +33,11 @@ This also works for commits, branches and worktrees within a project.
 
 ![3. Agent. A note below six lines of code explains what they do, and bells mark the files that matter](.github/assets/agent.png)
 
-Press **G** for a guide. It sums up the change, marks the files that matter and adds notes under the lines that need explaining. Every note has to quote a changed line. Better Git looks for the quote in the diff and drops the note if it isn't there.
+Open a PR or commit and press **G**. [Agent](#agent-setup) suggests which files to read first and explains the tricky parts right in the diff. Notes appear as Agent reads. Better Git checks each quote against the changed lines before showing it.
 
-Press **⌥⌘E** to explain a selection or a file you opened by itself, up to 32 KB. In a PR or commit with nothing selected, it explains the changes in the current file, from an excerpt if they are long. Agent also translates descriptions and comments and keeps the original in view. It writes in nine languages and posts nothing to GitHub.
+Press **A** or **⇧A** to move between notes. Agent can also link related changes across files. If one file starts a task and another cancels it, press **L** to follow the link between them and **L** again to return.
+
+For a closer look, select a passage or open a file on its own and press **⌥⌘E** (up to 32 KB). In a diff with nothing selected, Agent explains the current file’s changes, using an excerpt for a long diff. You can also read translations of PR descriptions and comments alongside the originals.
 
 ## See what worktrees and changes are made of
 
@@ -51,13 +53,13 @@ Press **⌥⌘E** to explain a selection or a file you opened by itself, up to 3
 
 Better Git reads files, commits and diffs directly from the repositories on your Mac. It can show up to 50,000 lines and 2 MB on one page. When a PR needs commits you don't have, Better Git fetches them into a separate cache.
 
-Codex, Claude Code and Antigravity sit right next to it. Ask one of them to open a GitHub link, and the pull request, commit or file appears in Better Git. To make this the default:
+Ask Codex, Claude Code or Antigravity to open a GitHub link and the PR, commit or file appears in Better Git. To make Better Git the default reader for those requests, add one rule.
 
 1. [Install](#install) the `bgit` command.
 2. Add the rule to the file your tool reads in every project. Create the file if you don't have it.
 
    ```md
-   Open GitHub pull request, commit and file links with `bgit '<url>'`, not in a browser.
+   Open GitHub pull request, commit and file links with `bgit '<url>'`.
    ```
 
    | Tool | File |
@@ -70,7 +72,7 @@ Codex, Claude Code and Antigravity sit right next to it. Ask one of them to open
 
 The link can point to the repository you are working in or to any project you have added to Better Git. Links you click yourself, and other pages such as issues, still open in your browser.
 
-You can also open the app from a terminal:
+The same commands work in a terminal.
 
 ```sh
 bgit 'https://github.com/owner/repo/pull/42'  # a PR, commit or file link
@@ -81,7 +83,24 @@ bgit worktree                                 # uncommitted changes in this work
 bgit file README.md --ref main                # a file at any revision
 ```
 
-`bgit -C /path/to/repo pr 42` uses another repository. With [Agent](#agent-setup) configured, `bgit warm pr 42 --language en` prepares a guide in advance.
+`bgit -C /path/to/repo pr 42` opens a PR from another repository.
+
+<details>
+<summary>Let an external agent leave notes in the diff</summary>
+
+In Antigravity or another MCP client, add one of these commands as a local stdio server. Replace the path and revision with your own. Each server reads one fixed comparison. Reconnect to pick up a new revision.
+
+```sh
+bgit -C /path/to/repo mcp pr 42
+bgit -C /path/to/repo mcp pr 42 --commit SHA
+bgit -C /path/to/repo mcp commit HEAD
+```
+
+> Trace what happens when an upload is cancelled and retried. Annotate the lines that control the retry, link them to the cancellation path, and open the review in Better Git.
+
+The agent can read the diff and surrounding code, prioritize files, link notes, translate the PR description and write a guide. The `open_review` tool brings up the same comparison in Better Git. These tools save notes locally and never post to GitHub.
+
+</details>
 
 ## Also in the app
 
@@ -106,12 +125,14 @@ Drag a repository into the sidebar to add it. Pull requests need a GitHub remote
 
 ### Agent setup
 
-Agent is optional. It sends PR text and code excerpts to DeepSeek and uses your API credits. Automatic guides are off by default.
+Agent is optional. Open **Settings** with **⌘,** and choose **DeepSeek**, **Codex** or **Claude Code**. Better Git remembers the model, reasoning effort and instructions for each one. All three share the same output language. Choose **Original** to keep the source language and turn off translation.
+
+For **Codex** or **Claude Code**, install the corresponding CLI and sign in from your terminal. Leave the model blank to use the CLI default. Codex also reads your global `~/.codex/AGENTS.md`.
 
 <details>
 <summary>Set up Agent with a DeepSeek API key</summary>
 
-Install Node.js 24.9.0 or later. Better Git looks for Node in `/opt/homebrew/bin`, `/usr/local/bin` and `~/.local/bin`. It requires this exact runtime version for its read-only profile.
+Install Node.js 24.9.0 or later. Better Git looks for Node in `/opt/homebrew/bin`, `/usr/local/bin` and `~/.local/bin`. Its read-only integration requires the exact package version below.
 
 ```sh
 npm install -g --prefix "$HOME/.local" @deepseek-ai/dsh@0.2.2-rc.1
@@ -121,6 +142,23 @@ DSH_HOME="$HOME/.dsh" "$HOME/.local/bin/dsh" web
 In the local web app, open **Settings → Models → DeepSeek**, enter your API key and click **Apply**. Stop the server with **Ctrl+C**. Open a PR in Better Git and press **G** to request a guide.
 
 </details>
+
+<details>
+<summary>Prepare PR guides in advance</summary>
+
+Run `bgit warm` in the repository to prepare a guide without opening a window. Use `--agent` to load that agent’s saved settings, including your instructions. The app reuses the guide when the PR revision, language and settings match.
+
+```sh
+bgit warm pr 42 --agent codex
+bgit warm pr 42 --agent claude --effort high
+bgit warm pr 42 --language en
+```
+
+The last command uses the default DeepSeek Flash settings. To prepare guides in the background while Better Git is running, enable **Prepare PR guides automatically** in Project Settings. This is off by default. Automatic guides always use DeepSeek Flash and appear with the default DeepSeek settings selected.
+
+</details>
+
+Better Git saves completed reviews and each external MCP update on your Mac. You can revisit cached notes offline for 90 days after the last update. If the PR’s base or head changes, Better Git keeps the old notes off the new diff.
 
 ## Keys
 
@@ -133,7 +171,9 @@ In the local web app, open **Settings → Models → DeepSeek**, enter your API 
 | **V** | Mark viewed and continue | **E** | Combined or each commit |
 | **S** | Side by side | **M** | Rendered or source |
 | **X** | Hide files not counted | **F** | Focus on code |
-| **G** | Ask Agent for a guide | **T** | Changes or conversation |
+| **G** | Start or stop a guide | **T** | Changes or conversation |
+| **A** **⇧A** | Next or previous Agent note | **L** | Jump between linked notes |
+| **⌥⌘E** | Explain selection or file | **⌥⌘T** | Show or hide description translation |
 | **/** | Find in changes | **O** | Open on GitHub |
 | **⌘K** | Go to anything | **⌥⌘C** | Copy with path and lines |
 
@@ -143,7 +183,7 @@ Press **?** in the app to see them all.
 
 History, files and diffs are read from local Git, with hooks and filters turned off. Discussions and PR details come from GitHub through `gh`. Commits you don't have yet go into a separate cache, and PRs you have opened stay readable offline.
 
-When you request a guide, explanation or translation, [Agent](#agent-setup) sends the relevant text and code excerpts to DeepSeek. If you enable **Prepare PR guides automatically** for a project, this also happens in the background. Both use API credits. Check that you can share the code before enabling Agent.
+When you ask [Agent](#agent-setup) for a guide, explanation or translation, the selected provider receives your instructions and the relevant text and code. This can use your CLI account quota or API credits. Automatic guides send PR details and code excerpts to DeepSeek and use API credits. External MCP clients use their own provider and permissions. Check that you can share the code before enabling a review.
 
 ## License
 
