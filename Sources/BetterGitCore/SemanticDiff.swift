@@ -1,14 +1,14 @@
 import Foundation
 
 package enum SemanticDiff {
-    private static let reports = SharedReads<SemanticReport?>(capacity: 160, bytes: 12 << 20) { report in
+    private static let reports = SharedReads<SemanticReport?>(capacity: 1024, bytes: 12 << 20) { report in
         report?.items.reduce(0) {
             let labels = $1.title.utf8.count + $1.group.utf8.count + $1.detail.utf8.count
             let examples = ($1.before?.utf8.count ?? 0) + ($1.after?.utf8.count ?? 0)
             return $0 + 256 + labels + examples + $1.related.count * 128
         } ?? 1
     }
-    private static let sources = SharedReads<String>(capacity: 192, bytes: 16 << 20) { $0.utf8.count + 128 }
+    private static let sources = SharedReads<String>(capacity: 192, bytes: 8 << 20) { $0.utf8.count + 128 }
     private static let trees = SharedReads<[String]>(capacity: 6, bytes: 12 << 20) {
         $0.reduce(0) { $0 + $1.utf8.count + 32 }
     }
@@ -68,8 +68,9 @@ package enum SemanticDiff {
         let hasNew = change.kind != .deleted
         let limit = kind == .dependencies ? 8 << 20 : Command.limit
         let oldPath = change.oldPath ?? change.path
-        async let left = hasOld ? text(oldPath, in: set, side: .left, limit: limit) : nil
-        async let right = hasNew ? text(change.path, in: set, side: .right, limit: limit) : nil
+        let batch = neighbors(of: change, in: set)
+        async let left = hasOld ? source(oldPath, in: set, side: .left, batch: batch, limit: limit) : nil
+        async let right = hasNew ? source(change.path, in: set, side: .right, batch: batch, limit: limit) : nil
         let input: SemanticInput
         do {
             input = try await SemanticInput(change.path, before: left, after: right, oldPath: oldPath)

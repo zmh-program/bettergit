@@ -120,6 +120,30 @@ import Testing
         #expect(batch.peers.first { $0.path == "empty.ts" }?.before == "")
     }
 
+    @Test func largeMixedComparisonKeepsAdjacentBlobsSeparate() async throws {
+        let f = try Fixture()
+        defer { f.remove() }
+        let paths = (0..<26).map { "changes/revision-\($0).sql" }
+        for (i, path) in paths.enumerated() {
+            try f.put(path, "CREATE TABLE table_\(i) (item_id integer);")
+        }
+        try f.commit("Original tables")
+        for (i, path) in paths.enumerated() {
+            try f.put(path, "CREATE TABLE table_\(i) (item_id integer);\nALTER TABLE table_\(i) DROP COLUMN old_\(i);")
+        }
+        try f.put("changes/revision-3b.sql", String(repeating: " ", count: Command.limit + 10))
+        try f.put("changes/revision-3c.sql", "a\0b")
+        try f.commit("Remove obsolete columns")
+        let set = try await committed(f)
+        for i in [4, 2, 25, 22, 3, 0, 7, 14, 25] {
+            let report = try #require(try await analyze(paths[i], set))
+            #expect(
+                report.items.contains {
+                    $0.title.contains("old_\(i)") && $0.location == SemanticLocation(paths[i], .right, 2)
+                })
+        }
+    }
+
     @Test func cancelledReadsDoNotPublish() async throws {
         let f = try Fixture()
         defer { f.remove() }
