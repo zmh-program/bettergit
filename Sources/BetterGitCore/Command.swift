@@ -76,7 +76,10 @@ enum Command {
         }
         return result
     }
-    static func run(_ executable: String, _ args: [String], cap: Int, online: Bool = false, measurement: Bool = false)
+    static func run(
+        _ executable: String, _ args: [String], cap: Int, online: Bool = false, measurement: Bool = false,
+        allowNoMatches: Bool = false, input: Data? = nil
+    )
         async throws -> Output
     {
         let process = Process()
@@ -96,7 +99,17 @@ enum Command {
         env["GH_HOST"] = "github.com"
         env["PATH"] = "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin"
         process.environment = env
-        process.standardInput = FileHandle.nullDevice
+        if let input {
+            // Prefill a short request before spawning, so the child cannot stall waiting
+            // for stdin while the reader is draining stdout (or vice versa).
+            guard input.count <= 4096 else { throw ReaderError("Git request too large.") }
+            let feed = Pipe()
+            try feed.fileHandleForWriting.write(contentsOf: input)
+            try feed.fileHandleForWriting.close()
+            process.standardInput = feed.fileHandleForReading
+        } else {
+            process.standardInput = FileHandle.nullDevice
+        }
         let diagnostics = online ? NetworkDiagnostics() : nil
         if let diagnostics {
             process.standardError = diagnostics.pipe
@@ -135,7 +148,9 @@ enum Command {
                         }
                         exit.wait()
                         if cancelled.withLock({ $0 }) { throw CancellationError() }
-                        if !truncated && process.terminationStatus != 0 {
+                        let noMatches =
+                            allowNoMatches && process.terminationReason == .exit && process.terminationStatus == 1
+                        if !truncated && !noMatches && process.terminationStatus != 0 {
                             if let diagnostics { throw ReaderError.network(diagnostics.failure()) }
                             throw ReaderError(
                                 "Git could not read this revision or path. Refresh the repository and check the selection."

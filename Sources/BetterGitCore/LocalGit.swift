@@ -165,7 +165,7 @@ enum LocalGit {
         try readDisk(dir, path: path, limit: Command.limit).document
     }
 
-    private static func readDisk(_ dir: String, path: String, limit: Int) throws -> Output {
+    static func readDisk(_ dir: String, path: String, limit: Int) throws -> Output {
         let root = URL(fileURLWithPath: dir).resolvingSymlinksInPath()
         let item = root.appendingPathComponent(path)
         guard item.deletingLastPathComponent().resolvingSymlinksInPath().path.appending("/").hasPrefix(root.path + "/")
