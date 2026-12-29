@@ -37,7 +37,7 @@ extension Canvas {
             switch layout.rows[row] {
             case .thread(let index): slots.append((.thread(index), layout.top(of: row), layout.height(of: row)))
             case .annotation(let index): slots.append((.annotation(index), layout.top(of: row), layout.height(of: row)))
-            case .line, .pair, .gap, .digest, .hunk: continue
+            case .line, .pair, .gap, .digest, .hunk, .fact: continue
             }
         }
         return (metrics.gutter(diff.digits), slots)
@@ -213,6 +213,13 @@ extension Canvas {
             block.isCollapsed = false
             block.isHeld = true
         }
+        if block.isBare, place.block == block.id, let line = place.line, let layout = block.layout(metrics),
+            layout.row(of: line) == nil
+        {
+            // A line that waits inside an entry is found there.
+            let entry = block.entry(at: line).flatMap { layout.row(of: Brief.Row.item($0)) }
+            place = Position(block: block.id, offset: entry.map { max(0, layout.top(of: $0) - Self.lead) } ?? 0)
+        }
         relayout(keeping: place)
         if !search.query.isEmpty { runSearch() }
     }
@@ -226,6 +233,11 @@ extension Canvas {
         let row = layout.row(at: y)
         if case .gap(let range) = layout.rows[row] { return range.lowerBound }
         if case .digest(let digest) = layout.rows[row] { return digest.place }
+        if case .fact(let index) = layout.rows[row], case .item(let entry)? = layout.brief?.rows[index],
+            let lines = block.lines(ofEntry: entry)
+        {
+            return lines.lowerBound
+        }
         return (row..<layout.rows.count).lazy.compactMap { layout.line(in: $0) }.first
     }
 

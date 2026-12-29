@@ -927,6 +927,15 @@ final class Browser {
         jump(to: Subject(repo: page.subject.repo, kind: .file(path, ref: ref)))
     }
 
+    // A caller that did not change itself is read in the project, at the revision that calls what changed.
+    func open(_ place: SemanticLocation, from block: Block) {
+        guard let page = book?.page(owning: block), let ref = page.subject.revision else { return }
+        let subject = Subject(repo: page.subject.repo, kind: .file(place.path, ref: ref))
+        jump(to: subject)
+        // The file may be open already. Otherwise the place is gone to once it is.
+        canvas?.expect(place, in: Block.name(of: place.path, in: subject.id))
+    }
+
     func reveal(_ thread: ReviewThread) {
         mode = .changes
         canvas?.show(thread: thread)

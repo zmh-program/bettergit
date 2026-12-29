@@ -285,6 +285,11 @@ extension Canvas {
                 if case .digest(let digest) = layout.rows[row], y >= area.minY - 1 {
                     return toggle(digest, in: blocks[index])
                 }
+                if case .fact(let fact) = layout.rows[row], y >= area.minY - 1, let name = layout.brief?.rows[fact],
+                    layout.brief?.opens(name) == true
+                {
+                    return press(Fact(block: blocks[index].id, row: name), in: blocks[index])
+                }
             }
         }
     }
@@ -315,7 +320,7 @@ extension Canvas {
 
     // MARK: Appearing
 
-    private func unveil(_ lines: [Range<Int>], in block: Block) {
+    func unveil(_ lines: [Range<Int>], in block: Block) {
         guard !Motion.isReduced, window?.occlusionState.contains(.visible) == true else { return }
         unveiling = Unveiling(block: block.id, lines: lines)
         veilTicker.start()
@@ -359,7 +364,7 @@ extension Digest {
 }
 
 // The sign of a change that is only mechanical, where other lines have a plus or a minus.
-@MainActor private enum KindMark {
+@MainActor enum KindMark {
     private struct Key: Hashable {
         let symbol: String
         let tint: NSColor

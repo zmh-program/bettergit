@@ -25,6 +25,24 @@ final class Block: Identifiable {
     // The face that was chosen by hand. Without one it follows the preference.
     private(set) var face: Face?
     var rendersDocuments = true
+    var readsMeaning = true {
+        didSet {
+            guard readsMeaning != oldValue else { return }
+            layout = nil
+            settleFold()
+        }
+    }
+    // Whether it was asked what this version of the change means. Files that cannot be asked about count as told.
+    var isStudied = true
+    // Whether lines of the file have been in sight.
+    var isSeen = false
+    private var source: Brief.Source?
+    // The lines behind each entry of the report.
+    private var entries: [Range<Int>?] = []
+    private var openings = Brief.Openings()
+    private var brief: Brief?
+    private var briefMetrics: Metrics?
+    private var keepsLines = false
     var isDeveloping = false
     // When the reader first saw that there is nothing to show yet.
     var awaited: TimeInterval?
@@ -44,7 +62,10 @@ final class Block: Identifiable {
     private var annotationAnchors: [Int: [Int]] = [:]
     private var annotationHeights: [ReviewSegment.Place: CGFloat] = [:]
     private(set) var threadHeights: [String: CGFloat] = [:]
-    var isCollapsed = false
+    var isCollapsed = false { didSet { isSettled = true } }
+    // What decides how a file opens, until somebody folds or opens it.
+    private let startsFolded: Bool
+    private var isSettled = false
     // Opened by hand, so it stays open although it was viewed.
     var isHeld = false
     var isRequested = false
@@ -64,12 +85,14 @@ final class Block: Identifiable {
     init(_ change: Change, owner: String, isAfterCode: Bool = false) {
         path = change.path
         self.owner = owner
-        id = "\(owner)\n\(change.path)"
+        id = Self.name(of: change.path, in: owner)
         self.change = change
         kind = PreviewKind.detect(change.path)
         categories = change.categories
         part = Part(categories)
-        isCollapsed = part >= .generated || (part == .tests && isAfterCode)
+        startsFolded = part >= .generated || (part == .tests && isAfterCode)
+        isCollapsed = startsFolded
+        restudy()
     }
 
     // The title that a part of the change opens with.
@@ -81,18 +104,22 @@ final class Block: Identifiable {
         content = .band(part)
         kind = nil
         categories = []
+        startsFolded = false
         self.part = part
     }
 
     init(path: String, owner: String, content: Content) {
         self.path = path
         self.owner = owner
-        id = path.isEmpty ? owner : "\(owner)\n\(path)"
+        id = path.isEmpty ? owner : Self.name(of: path, in: owner)
         self.content = content
         kind = content.isCover ? nil : PreviewKind.detect(path)
         categories = []
+        startsFolded = false
         part = .code
     }
+
+    static func name(of path: String, in owner: String) -> String { "\(owner)\n\(path)" }
 
     var diff: Diff? { if case .ready(let diff) = content { diff } else { nil } }
     var isPending: Bool {
@@ -125,7 +152,7 @@ final class Block: Identifiable {
         return diff != nil || isLook
     }
 
-    var hasFaces: Bool { isShowable && diff != nil }
+    var hasFaces: Bool { diff != nil && (isShowable || source != nil) }
 
     var isRendered: Bool {
         isShowable && (isLook || (face ?? (rendersDocuments ? .rendered : .source)) == .rendered)
@@ -133,12 +160,106 @@ final class Block: Identifiable {
 
     func turn() {
         guard hasFaces else { return }
-        face = isRendered ? .source : .rendered
+        face = isRendered || isBrief ? .source : .rendered
+        (keepsLines, isSettled) = (false, true)
         threadHeights = [:]
         annotationHeights = [:]
         layout = nil
         sheet = nil
     }
+
+    // MARK: What the change means
+
+    var report: SemanticReport? { source?.report }
+
+    // Whether what the change means is said above its lines or instead of them.
+    var isBrief: Bool {
+        source != nil && diff != nil && (face ?? (readsMeaning ? .rendered : .source)) == .rendered
+    }
+
+    // Whether the lines wait inside the entries they belong to.
+    var isBare: Bool { isBrief && !keepsLines && report?.kind.isFollowed == false }
+
+    // Asks again what the change means. Until the answer is there the last one stands.
+    func restudy() { isStudied = kind != nil || change.map(SemanticDiff.supports) != true }
+
+    // Tells whether this is news.
+    @discardableResult func receive(_ report: SemanticReport?, touched: Set<String> = []) -> Bool {
+        guard report != self.report || touched != source?.touched ?? [] else { return false }
+        // Lines that are being read stay where they are. What they mean joins them from above.
+        if source == nil { keepsLines = isSeen && !isCollapsed }
+        source = report.map { Brief.Source($0, touched: touched) }
+        locateEntries()
+        layout = nil
+        settleFold()
+        return true
+    }
+
+    private func locateEntries() {
+        entries = diff.flatMap { source?.lines(in: $0, path: path, oldPath: change?.oldPath) } ?? []
+        briefMetrics = nil
+    }
+
+    // What a tool wrote opens folded, and so do tests that come after code. What they mean is short enough to be
+    // read at once.
+    private func settleFold() {
+        guard startsFolded, !isSettled, isCollapsed == isBrief else { return }
+        isCollapsed = !isBrief
+        isSettled = false
+    }
+
+    private func brief(_ metrics: Metrics) -> Brief? {
+        guard isBrief, let source else { return nil }
+        if let brief, brief.isFollowed != isBare, metrics.isAlike(briefMetrics) { return brief }
+        let discussed = IndexSet(anchors.keys.filter { $0 >= 0 })
+        let result = Brief(
+            source, lines: entries, metrics: metrics, openings: openings, isFollowed: !isBare, discussed: discussed,
+            like: brief)
+        (brief, briefMetrics) = (result, metrics)
+        return result
+    }
+
+    private func reopen(_ change: (inout Brief.Openings) -> Void) {
+        change(&openings)
+        briefMetrics = nil
+        layout = nil
+    }
+
+    func toggle(entry: Int) {
+        guard let source, lines(ofEntry: entry) != nil else { return }
+        let isOpen = brief?.opened.contains(entry) == true
+        reopen { $0.items[source.names[entry]] = !isOpen }
+    }
+
+    func toggle(group: Int) {
+        guard let name = source?.groups[safe: group]?.name else { return }
+        reopen { $0.groups.formSymmetricDifference([name]) }
+    }
+
+    func extend(_ list: Brief.List) {
+        guard let name = source?.name(of: list) else { return }
+        reopen { $0.lists.insert(name) }
+    }
+
+    // Opens the entry a line belongs to. A line that belongs to none is found in the source.
+    private func open(entryOf line: Int) {
+        guard let source, let entry = Brief.item(at: line, in: entries),
+            let group = source.groups.firstIndex(where: { $0.items.contains(entry) })
+        else {
+            face = .source
+            layout = nil
+            return
+        }
+        reopen { openings in
+            openings.items[source.names[entry]] = true
+            if source.groups[group].isAside { openings.groups.insert(source.groups[group].name) }
+            openings.lists.formUnion([source.name(of: .groups), source.name(of: .items(group))])
+        }
+    }
+
+    // The entries by the lines behind them, and the other way around.
+    func lines(ofEntry entry: Int) -> Range<Int>? { entries[safe: entry] ?? nil }
+    func entry(at line: Int) -> Int? { Brief.item(at: line, in: entries) }
 
     // What stands in for a file that cannot be shown.
     var notice: String? {
@@ -174,8 +295,10 @@ final class Block: Identifiable {
         revealed = []
         choices = [:]
         annotationHeights = [:]
+        locateEntries()
         anchorAnnotations()
         anchor()
+        settleFold()
     }
 
     func annotate(_ note: Insight.Note?) {
@@ -265,6 +388,7 @@ final class Block: Identifiable {
 
     // Brings lines into sight wherever they are, folded or left out.
     func uncover(_ range: Range<Int>) {
+        if isBare { open(entryOf: range.lowerBound) }
         if let diff, !isRendered {
             fold(diff.groups.filter { $0.ranges.contains { $0.overlaps(range) } }.map(\.id), false)
         }
@@ -315,6 +439,12 @@ final class Block: Identifiable {
             unfolded = isFullyRevealed ? [] : IndexSet(integersIn: 0..<count)
             return resheet()
         }
+        if isBare, let source {
+            let isOpening = !isFullyRevealed
+            return reopen { openings in
+                for (name, lines) in zip(source.names, entries) where lines != nil { openings.items[name] = isOpening }
+            }
+        }
         guard let diff else { return }
         revealed = isFullyRevealed ? [] : IndexSet(integersIn: 0..<diff.lines.count)
         layout = nil
@@ -327,7 +457,10 @@ final class Block: Identifiable {
         return anchors.values.joined().count { !threads[$0].resolved }
     }
 
-    var canExpand: Bool { isRendered ? isFoldable : diff?.isPatch == true }
+    var canExpand: Bool {
+        if isBare { return entries.contains { $0 != nil } }
+        return isRendered ? isFoldable : diff?.isPatch == true
+    }
 
     // How many lines, paragraphs or pages can be folded away.
     var count: Int {
@@ -341,6 +474,7 @@ final class Block: Identifiable {
 
     var isFullyRevealed: Bool {
         if isRendered { return isUnfolded }
+        if isBare { return brief?.isWhole == true }
         return diff.map { !$0.isPatch || revealed.count >= $0.lines.count } ?? true
     }
 
@@ -403,6 +537,8 @@ final class Block: Identifiable {
 
     // The place in one face that stands for a place in the other.
     func counterpart(of place: Int) -> Int? {
+        // What a change means is told about the same lines.
+        if source != nil { return place }
         guard case .prose(let script)? = preview, let diff else { return nil }
         if isRendered {
             guard script.entries.indices.contains(place) else { return nil }
@@ -446,6 +582,14 @@ final class Block: Identifiable {
         for item in annotations {
             shown.insert(integersIn: item.location.first..<(item.location.last + 1))
         }
+        let brief = brief(metrics)
+        // An entry that is short, or that nothing changed in, is shown as a whole.
+        for entry in brief?.opened ?? [] {
+            guard let lines = lines(ofEntry: entry) else { continue }
+            if lines.count <= 30 || !diff.edits.contains(where: { $0.overlaps(lines) }) {
+                shown.insert(integersIn: lines)
+            }
+        }
         let rules = metrics.style.rules
         let groups = diff.groups.filter(rules.names)
         var folded: Set<Int> = []
@@ -466,7 +610,7 @@ final class Block: Identifiable {
             threadHeight: { index in
                 let thread = threads[index]
                 return threadHeights[thread.id] ?? Self.estimate(thread)
-            })
+            }, brief: brief)
         self.metrics = metrics
         layout = result
         return result
@@ -564,6 +708,7 @@ final class Block: Identifiable {
 
     private func anchor() {
         layout = nil
+        briefMetrics = nil
         tallied = nil
         resheet()
         anchors = [:]

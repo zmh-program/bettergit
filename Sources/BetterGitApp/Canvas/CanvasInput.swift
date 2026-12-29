@@ -6,6 +6,7 @@ extension Canvas {
         case band(Block)
         case gap(Block, Range<Int>)
         case digest(Block, Digest, isLink: Bool)
+        case fact(Block, Fact)
         case text(Block, Side?, Selection.Caret, isGutter: Bool)
         case other
     }
@@ -34,6 +35,7 @@ extension Canvas {
         switch layout.rows[row] {
         case .gap(let range): return .gap(block, range)
         case .digest(let digest): return hit(digest, in: block, layout, diff, x: point.x)
+        case .fact(let index): return hit(fact: index, in: block, layout, x: point.x)
         case .hunk, .thread, .annotation: return .other
         case .line(let index): line = index
         case .pair(let left, let right): line = isRight ? right : left
@@ -72,6 +74,8 @@ extension Canvas {
             } else {
                 toggle(digest, in: block, isWide: event.modifierFlags.contains(.option))
             }
+        case .fact(let block, let fact):
+            press(fact, in: block, isWide: event.modifierFlags.contains(.option))
         case .text(let block, let side, let caret, let isGutter):
             guard let diff = block.diff else { return }
             let clicks = isGutter ? 3 : event.clickCount
@@ -202,11 +206,19 @@ extension Canvas {
         case .gap(let block, let range):
             NSCursor.pointingHand.set()
             hover(nil as Hover?)
+            hover(fact: nil)
             hover(gap: (block.id, range))
         case .digest(let block, let digest, let isLink):
             NSCursor.pointingHand.set()
             hover(gap: nil)
+            hover(fact: nil)
             hover(Hover(block: block.id, digest: digest, isLink: isLink))
+        case .fact(let block, let fact):
+            let leads = deed(of: fact, in: block) != nil
+            (leads ? NSCursor.pointingHand : .arrow).set()
+            hover(gap: nil)
+            hover(nil as Hover?)
+            hover(fact: leads ? fact : nil)
         case .text(_, _, _, let isGutter):
             (isGutter ? NSCursor.arrow : .iBeam).set()
             leave()
@@ -221,6 +233,7 @@ extension Canvas {
     private func leave() {
         hover(gap: nil)
         hover(nil as Hover?)
+        hover(fact: nil)
     }
 
     private func hover(gap: (block: String, range: Range<Int>)?) {
@@ -342,6 +355,7 @@ extension Canvas {
         guard block.isFile, let page = book?.page(owning: block) else { return nil }
         let menu = NSMenu()
         if case .digest(_, let digest, _) = hit(point) { append(digest, in: block, to: menu) }
+        if case .fact(_, let fact) = hit(point) { append(fact, in: block, to: menu) }
         if selection.map({ !$0.span.isEmpty }) == true {
             menu.addItem(withTitle: "Copy", action: #selector(copy(_:)), keyEquivalent: "")
             menu.addItem(withTitle: "Copy with Location", action: #selector(copyQuote(_:)), keyEquivalent: "")
@@ -357,12 +371,14 @@ extension Canvas {
         }
         menu.append("Copy Path") { [weak self] in self?.perform(.copyPath, on: block) }
         if block.hasFaces {
-            menu.append(block.isRendered ? "Show Source" : "Show Rendered") { [weak self] in
+            let other = block.report == nil ? "Show Rendered" : "Show Semantic Diff"
+            menu.append(block.isRendered || block.isBrief ? "Show Source" : other) { [weak self] in
                 self?.perform(.turn, on: block)
             }
         }
         if block.canExpand {
-            menu.append(block.isFullyRevealed ? "Show Changes Only" : "Show Full File") { [weak self] in
+            let titles = block.isBare ? ("Fold All Lines", "Show All Lines") : ("Show Changes Only", "Show Full File")
+            menu.append(block.isFullyRevealed ? titles.0 : titles.1) { [weak self] in
                 self?.perform(.expand, on: block)
             }
         }
@@ -579,6 +595,8 @@ extension Canvas {
             case .thread(let item): return step == .thread ? (block.threads[item].id, y) : nil
             case .line(let index): line = index
             case .pair(let left, let right): line = left ?? right
+            // What the change means is read before its lines.
+            case .fact(let index): return step == .edit && index == 0 ? ("", y) : nil
             case .gap, .digest, .hunk, .annotation: return nil
             }
             guard step == .edit, let line, diff.lines[line].kind != .context else { return nil }
@@ -685,7 +703,8 @@ extension Canvas {
         guard let match, let index = matchIndex else { return }
         let block = blocks[index]
         if block.isRendered { return reveal(entry: match.line, in: block) }
-        guard let layout = block.layout(metrics), let row = layout.row(of: match.line) else { return }
+        guard let layout = block.layout(metrics) else { return }
+        guard let row = layout.row(of: match.line) else { return block.uncover(match.line..<(match.line + 1)) }
         switch layout.rows[row] {
         case .gap: block.reveal(max(0, match.line - 6)..<(match.line + 7))
         case .digest(let digest):

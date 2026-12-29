@@ -22,6 +22,8 @@ final class FileHeader: NSView {
         var isViewed: Bool?
         // Nothing for a file that has only one way to be shown.
         var isRendered: Bool?
+        // Whether that other way is what the change means, and whether its lines wait inside of it.
+        var hasMeaning = false, isBare = false
 
         var controls: CGFloat { (canExpand ? 52 : 20) + (isViewed == nil ? 0 : 30) + (isRendered == nil ? 0 : 30) }
     }
@@ -43,6 +45,7 @@ final class FileHeader: NSView {
         static let read = make("checkmark.circle.fill", 13)
         static let source = make("chevron.left.forwardslash.chevron.right", 11.5)
         static let rendered = make("text.page", 13)
+        static let meaning = make("list.bullet", 13)
 
         private static func make(_ name: String, _ size: CGFloat) -> NSImage? {
             NSImage(systemSymbolName: name, accessibilityDescription: nil)?
@@ -111,7 +114,9 @@ final class FileHeader: NSView {
             deletions: block.change?.deletions ?? 0, threads: block.anchors.values.reduce(0) { $0 + $1.count },
             open: block.openThreads, isCollapsed: block.isCollapsed,
             isExpanded: block.isFullyRevealed, isPinned: isPinned, canExpand: block.canExpand,
-            isQuiet: isQuiet, isViewed: isViewed, isRendered: block.hasFaces ? block.isRendered : nil
+            isQuiet: isQuiet, isViewed: isViewed,
+            isRendered: block.hasFaces ? block.isRendered || block.isBrief : nil, hasMeaning: block.report != nil,
+            isBare: block.isBare
         )
         guard content != self.content else { return }
         let old = self.content
@@ -126,10 +131,10 @@ final class FileHeader: NSView {
         (worded.1.isPinned, worded.1.isCollapsed) = (false, false)
         if worded.0 != worded.1 { words = nil }
         // A button asked to show what it shows already still lays itself out again.
-        let arrows = content.isExpanded ? Symbol.contract : Symbol.expand
-        if expand.image !== arrows {
-            let title = content.isExpanded ? "Show changes only" : "Show full file"
-            expand.image = arrows
+        let titles = content.isBare ? ("Fold all lines", "Show all lines") : ("Show changes only", "Show full file")
+        let title = content.isExpanded ? titles.0 : titles.1
+        if expand.toolTip != title {
+            expand.image = content.isExpanded ? Symbol.contract : Symbol.expand
             expand.toolTip = title
             expand.setAccessibilityLabel(title)
         }
@@ -143,10 +148,10 @@ final class FileHeader: NSView {
             check.setAccessibilityLabel(title)
         }
         if let isRendered = content.isRendered {
-            let symbol = isRendered ? Symbol.source : Symbol.rendered
-            if face.image !== symbol {
-                let title = isRendered ? "Show source (M)" : "Show rendered (M)"
-                face.image = symbol
+            let title =
+                isRendered ? "Show source (M)" : content.hasMeaning ? "Show semantic diff (M)" : "Show rendered (M)"
+            if face.toolTip != title {
+                face.image = isRendered ? Symbol.source : content.hasMeaning ? Symbol.meaning : Symbol.rendered
                 face.toolTip = title
                 face.setAccessibilityLabel(title)
             }

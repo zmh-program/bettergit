@@ -60,12 +60,16 @@ final class Canvas: NSView {
     var isDrawing = false
     var pendingSegment: (String, ReviewSegment)?
     var reviewLocation: ReviewLocation?
+    // A place that is gone to as soon as its file is there.
+    var pendingPlace: (block: String, place: SemanticLocation)?
     var selection: Selection?
     var onExplain: ((Passage) -> Void)?
     var selectionDrag: SelectionDrag?
     lazy var selectionTicker = Ticker(self) { [weak self] in self?.advanceSelection(by: $0) ?? false }
     var hoveredGap: (block: String, range: Range<Int>)?
     var hoveredDigest: Hover?
+    var hoveredFact: Fact?
+    var factElements: [Fact: NSAccessibilityElement] = [:]
     var unveiling: Unveiling?
     lazy var veilTicker = Ticker(self) { [weak self] in self?.advanceVeil(by: $0) ?? false }
     var reckoner: Task<Void, Never>?
@@ -86,6 +90,7 @@ final class Canvas: NSView {
     var onSearch: ((Search) -> Void)?
     var makeExhibit: ((Exhibit, CGFloat) -> AnyView)?
     var onLink: ((_ address: String, _ block: Block) -> Void)?
+    var onPlace: ((SemanticLocation, _ block: Block) -> Void)?
     var onRule: ((ReadingGroup.Kind, Rules.Level) -> Void)?
 
     override init(frame: NSRect) {
@@ -115,10 +120,13 @@ final class Canvas: NSView {
         endSelectionDrag()
         self.book = book
         selection = nil
+        let awaited = pendingPlace
         clearReviewLocation()
         arrivals = []
         hoveredGap = nil
         hoveredDigest = nil
+        hoveredFact = nil
+        factElements = [:]
         toolTip = nil
         unveiling = nil
         reckoner?.cancel()
@@ -136,13 +144,21 @@ final class Canvas: NSView {
         blocks = book?.flow(sieve) ?? []
         revisions = [:]
         release(blocks)
-        for block in blocks { block.rendersDocuments = metrics.style.rendersDocuments }
+        blocks.forEach(style)
         blocks.forEach(fold)
+        // The place belongs to the book it was meant for, which can take a moment to open.
+        if book == nil || blocks.contains(where: { $0.id == awaited?.block }) { pendingPlace = awaited }
         // A book that was last read at another width opens with what is in sight and takes its time for the rest.
         if blocks.contains(where: { $0.isStale(metrics) }) { refineLater() }
         relayout(keeping: book.flatMap { positions[$0.reading] } ?? Position())
         book?.resume { [weak self] in self?.receive($0) }
+        resolvePlace()
         reckon()
+    }
+
+    private func style(_ block: Block) {
+        block.rendersDocuments = metrics.style.rendersDocuments
+        block.readsMeaning = metrics.style.readsMeaning
     }
 
     // The files of the kinds that are named quiet stand back: their headers say so.
@@ -169,6 +185,7 @@ final class Canvas: NSView {
             blocks = book.flow(sieve)
             // A file that comes back into view may have changed while it was left out.
             release(blocks)
+            blocks.forEach(self.style)
         }
         let turns = style.rendersDocuments != metrics.style.rendersDocuments
         if isStyled {
@@ -178,8 +195,9 @@ final class Canvas: NSView {
             if !metrics.isAlike(old) { (fragments, mixed) = ([:], nil) }
             if isReruled { for block in blocks { block.settleFolds() } }
             hoveredDigest = nil
+            hoveredFact = nil
             unveiling = nil
-            for block in blocks { block.rendersDocuments = style.rendersDocuments }
+            blocks.forEach(self.style)
             if blocks.contains(where: { $0.isRendered && $0.isStale(metrics) }) { refineLater() }
         }
         if isReruled {
@@ -249,7 +267,8 @@ final class Canvas: NSView {
             let place = position()
             blocks = book.flow(sieve)
             release(blocks)
-            for block in blocks { block.rendersDocuments = metrics.style.rendersDocuments }
+            hoveredFact = nil
+            blocks.forEach(style)
             blocks.forEach(fold)
             if blocks.contains(where: { $0.isRendered && $0.isStale(metrics) }) { refineLater() }
             relayout(keeping: place)
@@ -258,6 +277,7 @@ final class Canvas: NSView {
         }
         if case .block(let block) = update {
             release([block])
+            if hoveredFact?.block == block.id { hoveredFact = nil }
             fold(block)
             if block.isRendered, block.isStale(metrics) { refineLater() }
         }
@@ -319,6 +339,7 @@ final class Canvas: NSView {
         isScheduled = false
         relayout(keeping: position())
         resolveSegment()
+        resolvePlace()
         if !search.query.isEmpty { runSearch() }
     }
 
@@ -377,6 +398,7 @@ final class Canvas: NSView {
 
     func clearReviewLocation() {
         pendingSegment = nil
+        pendingPlace = nil
         if reviewLocation != nil {
             reviewLocation = nil
             needsDisplay = true
@@ -747,7 +769,7 @@ extension Layout {
         switch rows[row] {
         case .line(let index): index
         case .pair(let left, let right): right ?? left
-        case .gap, .digest, .hunk, .thread, .annotation: nil
+        case .gap, .digest, .hunk, .thread, .annotation, .fact: nil
         }
     }
 }

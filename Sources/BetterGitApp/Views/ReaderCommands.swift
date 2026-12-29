@@ -38,9 +38,9 @@ struct ReaderCommands: Commands {
             Divider()
             Toggle("Side by Side", isOn: Bindable(preferences).isSplit)
             Toggle("Rendered Documents", isOn: Bindable(preferences).rendersDocuments)
+            Toggle("Semantic Diff", isOn: Bindable(preferences).readsMeaning)
             Toggle("Smart Reading", isOn: Bindable(preferences).rules.isOn)
-            Button("Open or Fold Next Group") { browser?.canvas?.toggleNearest() }
-                .disabled(browser?.book == nil || !preferences.rules.isOn)
+            Button("Open or Fold Next Group") { browser?.canvas?.toggleNearest() }.disabled(browser?.book == nil)
             Button("Larger Text") { preferences.zoom(1) }.keyboardShortcut("+")
             Button("Smaller Text") { preferences.zoom(-1) }.keyboardShortcut("-")
             Button("Standard Text") { preferences.fontSize = 14 }.keyboardShortcut("0")
@@ -101,7 +101,7 @@ extension Browser {
         ("]  [", "Next or previous item in the list"), ("}  {", "Next or previous commit of the pull request"),
         ("⌘ click  ⇧ click", "Read several items together"), ("E", "Combined, or each commit after another"),
         ("Space  ⇧Space", "Page down or up"), ("S", "Side by side"), ("X", "Hide files not counted"),
-        ("M", "Rendered document or its source"), ("D", "Smart reading, or the exact diff"),
+        ("M", "Semantic diff or rendered document, or the source"), ("D", "Smart reading, or the exact diff"),
         ("I", "Open or fold the next group of folded lines"),
         ("V", "Mark the file as viewed and go to the next"), ("F", "Focus on code"), ("T", "Changes or conversation"),
         ("R", "Mark as reviewed"), ("O", "Open on GitHub"), ("G", "Ask Agent for a guide to the change"),

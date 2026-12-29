@@ -20,6 +20,7 @@ protocol Backend: Sendable {
     func markReviewed(_ pr: PullRequest) async
     func changes(_ repo: Repository, _ comparison: Comparison) async throws -> ChangeSet
     func diff(_ set: ChangeSet, _ change: Change, context: Int) async throws -> Document
+    func semantics(_ set: ChangeSet, _ change: Change) async throws -> SemanticReport?
     func avatar(for login: String, url: String?) async -> Data?
     func cachedInsight(_ request: InsightRequest) async -> Insight?
     func insight(_ request: InsightRequest, refresh: Bool) async throws -> Insight
@@ -30,6 +31,9 @@ protocol Backend: Sendable {
 }
 
 extension Reader: Backend {
+    nonisolated func semantics(_ set: ChangeSet, _ change: Change) async throws -> SemanticReport? {
+        try await SemanticDiff.analyze(change, in: set)
+    }
     nonisolated func logo(in repo: Repository) async -> ProjectLogo? { await ProjectLogos.detected(in: repo) }
     nonisolated func image(at url: URL) async throws -> Data { try await ProjectLogos.custom(from: url) }
     nonisolated func usage(of tree: Worktree) async throws -> StorageUsage { try await ProjectStorage.measure(tree) }
@@ -78,6 +82,9 @@ struct Tracked: Backend {
     }
     func diff(_ set: ChangeSet, _ change: Change, context: Int) async throws -> Document {
         try await base.diff(set, change, context: context)
+    }
+    func semantics(_ set: ChangeSet, _ change: Change) async throws -> SemanticReport? {
+        try await base.semantics(set, change)
     }
     func avatar(for login: String, url: String?) async -> Data? { await base.avatar(for: login, url: url) }
     func cachedInsight(_ request: InsightRequest) async -> Insight? { await base.cachedInsight(request) }

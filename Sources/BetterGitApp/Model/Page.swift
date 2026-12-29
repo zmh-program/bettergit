@@ -38,6 +38,11 @@ final class Page: Identifiable {
     @ObservationIgnored private var census: Task<Void, Never>?
     @ObservationIgnored private var watcher: Watcher?
     @ObservationIgnored private var developers: [String: Task<Void, Never>] = [:]
+    @ObservationIgnored private var students: [String: Task<Void, Never>] = [:]
+    @ObservationIgnored private var paths: Set<String> = []
+    // How many files are worked on at once to tell what their changes mean, and how long their lines wait for it.
+    private static let desks = 4
+    private static let patience = Duration.milliseconds(150)
     // What images and pages may take up before they are only read as they come into sight.
     private static let allowance = 64 * 1024 * 1024
     @ObservationIgnored private var isActive = false
@@ -95,6 +100,7 @@ final class Page: Identifiable {
             try await prepare()
             phase = .ready
         } catch {
+            dismiss()
             if !Task.isCancelled, !(error is CancellationError) { phase = .failed(error.localizedDescription) }
             throw error
         }
@@ -116,6 +122,7 @@ final class Page: Identifiable {
         onUpdate = nil
         for task in developers.values { task.cancel() }
         developers = [:]
+        dismiss()
         for block in blocks {
             if case .loading = block.content { block.isRequested = false }
             if block.isDeveloping { (block.isDeveloping, block.isRequested) = (false, false) }
@@ -140,6 +147,49 @@ final class Page: Identifiable {
             block.show(preview)
             onUpdate?(.block(block))
         }
+    }
+
+    // Works out what a change means while its lines are read, so that both can come up together.
+    @discardableResult private func study(_ block: Block) -> Task<Void, Never>? {
+        if let student = students[block.id] { return student }
+        guard !block.isStudied, students.count < Self.desks, let set, let change = block.change else { return nil }
+        block.isStudied = true
+        let student = Task { [backend] in
+            var report = block.report
+            // When the answer fails to come, the last one is still the best there is.
+            do { report = try await backend.semantics(set, change) } catch {}
+            guard !Task.isCancelled else { return }
+            students[block.id] = nil
+            receive(report, for: block)
+            studyOn()
+        }
+        students[block.id] = student
+        return student
+    }
+
+    // Goes on with the files nearest to what is being read.
+    private func studyOn() {
+        while isActive, students.count < Self.desks, let block = nearest({ $0.isRequested && !$0.isStudied }) {
+            guard study(block) != nil else { return }
+        }
+    }
+
+    private func receive(_ report: SemanticReport?, for block: Block) {
+        // Without anything to say about it, a file is read as it is written.
+        let report = report?.items.isEmpty == false ? report : nil
+        let reached = Set(report?.items.flatMap { $0.related.map(\.path) } ?? [])
+        // A file that is still being read comes up with it.
+        guard block.receive(report, touched: reached.intersection(paths)), !block.isPending else { return }
+        onUpdate?(.block(block))
+    }
+
+    // Lets go of what nobody waits for any more. It is asked for again when the page is.
+    private func dismiss() {
+        for (id, student) in students {
+            student.cancel()
+            blocks.first { $0.id == id }?.restudy()
+        }
+        students = [:]
     }
 
     private func preview(of block: Block) async -> Preview? {
@@ -212,6 +262,7 @@ final class Page: Identifiable {
 
     private func proceed() {
         loadRemaining()
+        studyOn()
         if subject.pull != nil, talks { retryDiscussion() }
         if subject.commits.count > 1, census == nil { census = Task { await countStrays() } }
         if !subject.isImmutable { invalidate() }
@@ -267,6 +318,7 @@ final class Page: Identifiable {
             return block
         }
         if changes != set.changes { changes = set.changes }
+        paths = Set(set.changes.map(\.path))
     }
 
     // The code comes first, then the other parts in the order they ask for attention. Within a part every folder
@@ -300,23 +352,30 @@ final class Page: Identifiable {
     }
 
     private func next() -> Block? {
+        let block = nearest { !$0.isRequested && !$0.isDeveloping }
+        block?.isRequested = true
+        return block
+    }
+
+    private func nearest(_ isDue: (Block) -> Bool) -> Block? {
         var best: (block: Block, distance: Int)?
-        for (index, block) in blocks.enumerated() where !block.isRequested && !block.isDeveloping {
+        for (index, block) in blocks.enumerated() where isDue(block) {
             let distance = index >= focus ? index - focus : 2 * (focus - index)
             if distance < best?.distance ?? .max { best = (block, distance) }
         }
-        best?.block.isRequested = true
         return best?.block
     }
 
     private func load(_ block: Block) async {
         guard let set, let change = block.change else { return }
         block.isDeveloping = true
+        let student = study(block)
         let content = await Self.content(change, in: set, backend: backend)
         var preview: Preview?
         if !block.isCollapsed, block.preview != nil || weight < Self.allowance {
             preview = await Self.preview(change, in: set, content: content, repo: subject.repo, backend: backend)
         }
+        if let student { await Patience.wait(for: student, atMost: Self.patience) }
         // Leaving the page has already given the block back, and it may be read again by now.
         guard !Task.isCancelled else { return }
         block.isDeveloping = false
@@ -465,8 +524,15 @@ final class Page: Identifiable {
             place(block, in: fresh)
             block.show(content, preview)
         }
+        // What was said about the lines stands until it is known whether it still holds. That can hang on other files.
+        for block in blocks
+        where contents[block.path] != nil || students[block.id] != nil || block.report?.kind.reachesOthers == true {
+            students.removeValue(forKey: block.id)?.cancel()
+            block.restudy()
+        }
         onUpdate?(.blocks)
         loadRemaining()
+        studyOn()
     }
 
     private func stamp(_ path: String) -> Date? {
@@ -517,5 +583,30 @@ final class Page: Identifiable {
         let known = Set(chosen.map(\.sha))
         let count = range.filter { !known.contains($0.sha) }.count
         if count != strays { strays = count }
+    }
+}
+
+// Waits for some work, but no longer than it is worth. The work goes on by itself.
+@MainActor private final class Patience {
+    private var continuation: CheckedContinuation<Void, Never>?
+
+    static func wait(for work: Task<Void, Never>, atMost time: Duration) async {
+        let patience = Patience()
+        await withCheckedContinuation { continuation in
+            patience.continuation = continuation
+            Task {
+                await work.value
+                patience.end()
+            }
+            Task {
+                try? await Task.sleep(for: time)
+                patience.end()
+            }
+        }
+    }
+
+    private func end() {
+        continuation?.resume()
+        continuation = nil
     }
 }

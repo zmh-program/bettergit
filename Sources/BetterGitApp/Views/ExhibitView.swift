@@ -22,6 +22,8 @@ struct Staging: Equatable {
     let frame: CGSize
     let old, new: CGSize
     let height: CGFloat
+    // The room both versions take when they lie on top of each other at one corner.
+    var extent: CGSize { CGSize(width: max(old.width, new.width), height: max(old.height, new.height)) }
 
     init(_ exhibit: Exhibit, width: CGFloat, mode: Contrast) {
         self.mode = mode
@@ -51,23 +53,21 @@ struct ExhibitView: View {
     @Environment(Preferences.self) private var preferences
     let exhibit: Exhibit
     let width: CGFloat
+    @State private var found: (exhibit: Int, visual: SemanticVisual)?
 
     var body: some View {
         let stage = Staging(exhibit, width: width, mode: preferences.comparison)
+        let visual = found?.exhibit == exhibit.id ? found?.visual : Darkroom.shared.differences(in: exhibit)
         VStack(alignment: .leading, spacing: 0) {
-            if exhibit.isCompared {
-                Segments(
-                    items: Contrast.allCases.map { ($0, $0.rawValue) }, selection: preferences.comparison,
-                    isCompact: true
-                ) { preferences.comparison = $0 }
-                .frame(height: Staging.controls, alignment: .top)
-            }
+            if exhibit.isCompared { controls(visual) }
             if let old = exhibit.old, let new = exhibit.new {
                 switch stage.mode {
                 case .beside:
+                    // Without a difference to point out, both are shown as they are.
+                    let shown = preferences.highlightsChanges && visual?.changedFraction ?? 0 > 0 ? visual : nil
                     HStack(alignment: .top, spacing: Staging.gap) {
-                        panel(old, stage.old, stage.frame, "Before")
-                        panel(new, stage.new, stage.frame, "After")
+                        panel(old, stage.old, stage, "Before", shown, Theme.removed)
+                        panel(new, stage.new, stage, "After", shown, Theme.added)
                     }
                 case .swipe:
                     captioned(caption(old, "Before") + "   →   " + caption(new, "After")) {
@@ -77,18 +77,53 @@ struct ExhibitView: View {
                     captioned("What stays the same is black") { Difference(old: old, new: new, stage: stage) }
                 }
             } else if let shot = exhibit.new ?? exhibit.old {
-                panel(shot, exhibit.new == nil ? stage.old : stage.new, stage.frame, nil)
+                panel(shot, exhibit.new == nil ? stage.old : stage.new, stage, nil)
             }
         }
         .padding(.horizontal, Staging.margin)
         .padding(.top, 18)
         .frame(width: width, height: stage.height, alignment: .topLeading)
         .background(Color.surface)
+        .task(id: exhibit.id) {
+            guard let visual = await Darkroom.shared.compare(exhibit), !Task.isCancelled else { return }
+            found = (exhibit.id, visual)
+        }
     }
 
-    private func panel(_ shot: Shot, _ size: CGSize, _ frame: CGSize, _ title: String?) -> some View {
-        captioned(caption(shot, title)) {
-            Picture(shot: shot, size: size)
+    private func controls(_ visual: SemanticVisual?) -> some View {
+        HStack(spacing: 10) {
+            Segments(
+                items: Contrast.allCases.map { ($0, $0.rawValue) }, selection: preferences.comparison, isCompact: true
+            ) { preferences.comparison = $0 }
+            Spacer(minLength: 0)
+            if let visual {
+                Text(Self.extent(of: visual.changedFraction)).font(.system(size: 12.5)).monospacedDigit()
+                    .foregroundStyle(Color.muted).lineLimit(1)
+            }
+            if preferences.comparison == .beside {
+                IconButton(title: "Highlight changes", symbol: "highlighter", isOn: preferences.highlightsChanges) {
+                    preferences.highlightsChanges.toggle()
+                }
+            }
+        }
+        .frame(height: 28)
+        .frame(height: Staging.controls, alignment: .top)
+    }
+
+    // Says how much of an image is not the same any more.
+    static func extent(of share: Double) -> String {
+        if share <= 0 { return "No visible difference" }
+        if share < 0.001 { return "Less than 0.1% changed" }
+        return "\(share.formatted(.percent.precision(.fractionLength(0...1)))) changed"
+    }
+
+    private func panel(
+        _ shot: Shot, _ size: CGSize, _ stage: Staging, _ title: String?, _ visual: SemanticVisual? = nil,
+        _ tint: NSColor = .clear
+    ) -> some View {
+        let frame = stage.frame
+        return captioned(caption(shot, title)) {
+            Marked(shot: shot, size: size, extent: stage.extent, visual: visual, tint: Color(nsColor: tint))
                 .frame(width: frame.width, height: frame.height)
                 .background { Ground(isClear: shot.isClear, isDark: shot.isLight) }
                 .clipShape(.rect(cornerRadius: 10, style: .continuous))
@@ -157,6 +192,30 @@ private struct Picture: View {
             let ready = await Darkroom.shared.develop(shot, edge)
             if !Task.isCancelled { image = ready }
         }
+    }
+}
+
+// One version of an image. What differs from the other one keeps its colour while the rest stands back.
+private struct Marked: View {
+    let shot: Shot
+    let size, extent: CGSize
+    let visual: SemanticVisual?
+    let tint: Color
+
+    var body: some View {
+        ZStack {
+            Picture(shot: shot, size: size).opacity(visual == nil ? 1 : 0.24)
+            if let visual {
+                Picture(shot: shot, size: size)
+                    .mask(alignment: .topLeading) {
+                        Image(decorative: visual.overlay, scale: 1).resizable()
+                            .frame(width: extent.width, height: extent.height)
+                    }
+                    .shadow(color: tint, radius: 1.5)
+                    .transition(.opacity)
+            }
+        }
+        .animation(Motion.fade, value: visual == nil)
     }
 }
 

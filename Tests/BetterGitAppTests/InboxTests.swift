@@ -35,6 +35,7 @@ private actor InboxSource: Backend {
     func discussion(_ pr: PullRequest) async throws -> Discussion { throw CancellationError() }
     func changes(_ repo: Repository, _ comparison: Comparison) async throws -> ChangeSet { throw CancellationError() }
     func diff(_ set: ChangeSet, _ change: Change, context: Int) async throws -> Document { throw CancellationError() }
+    func semantics(_ set: ChangeSet, _ change: Change) async throws -> SemanticReport? { nil }
     func avatar(for login: String, url: String?) async -> Data? { nil }
     func cachedInsight(_ request: InsightRequest) async -> Insight? { nil }
     func insight(_ request: InsightRequest, refresh: Bool) async throws -> Insight { throw Fixture.Failure() }

@@ -29,6 +29,7 @@ struct Fixture: Backend {
     }
     var remembered: @Sendable (InsightRequest) -> Insight? = { _ in nil }
     var answer: @Sendable (InsightRequest, Bool) async throws -> Insight = { _, _ in throw Failure() }
+    var meaning: @Sendable (Change) async throws -> SemanticReport? = { _ in nil }
 
     func discover(in folder: URL) async -> [Repository] { repositories.filter { $0.path.hasPrefix(folder.path + "/") } }
     func add(_ url: URL) async throws -> Repository {
@@ -63,6 +64,7 @@ struct Fixture: Backend {
     func diff(_ set: ChangeSet, _ change: Change, context: Int) async throws -> Document {
         Document(text: patch(change), binary: false, truncated: false)
     }
+    func semantics(_ set: ChangeSet, _ change: Change) async throws -> SemanticReport? { try await meaning(change) }
     func avatar(for login: String, url: String?) async -> Data? { await portrait(login, url) }
     func cachedInsight(_ request: InsightRequest) async -> Insight? { remembered(request) }
     func insight(_ request: InsightRequest, refresh: Bool) async throws -> Insight {

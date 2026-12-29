@@ -25,6 +25,7 @@ extension Canvas {
                 draw(line, at: NSPoint(x: 38, y: top + 36), in: context)
             case .ready(let diff):
                 guard let layout = block.layout(metrics) else { continue }
+                block.isSeen = true
                 var row = layout.row(at: dirtyRect.minY - top)
                 while row < layout.rows.count, top + layout.top(of: row) < dirtyRect.maxY {
                     let rect = NSRect(
@@ -98,6 +99,8 @@ extension Canvas {
         case .hunk(let index):
             drawSeparator(
                 in: rect, isHovered: false, title: "Lines not loaded", scope: diff.scope(of: index), diff, context)
+        case .fact(let index):
+            if let brief = layout.brief { self.draw(fact: index, of: block, brief, in: rect, context) }
         case .thread, .annotation: break
         }
     }

@@ -58,7 +58,7 @@ private func covered(_ rows: [Layout.Row]) -> [Int] {
         case .pair(let left, let right): left == right ? [left].compactMap { $0 } : [left, right].compactMap { $0 }
         case .gap(let range): Array(range)
         case .digest(let digest): (digest.folded + digest.unchanged).flatMap { Array($0) }
-        case .hunk, .thread, .annotation: []
+        case .hunk, .thread, .annotation, .fact: []
         }
     }
 }

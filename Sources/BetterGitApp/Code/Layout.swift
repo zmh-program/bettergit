@@ -4,6 +4,7 @@ struct Style: Equatable {
     var size: CGFloat = 14
     var isSplit = false
     var rendersDocuments = true
+    var readsMeaning = true
     var comparison = Contrast.beside
     var rules = Rules()
 }
@@ -57,10 +58,13 @@ struct Layout {
         case hunk(Int)
         case thread(Int)
         case annotation(Int)
+        // A row of what the change means.
+        case fact(Int)
     }
 
     static let context = 4
     let rows: [Row]
+    let brief: Brief?
     private(set) var tops: [CGFloat]
     private let groups: [Int: ReadingGroup]
     private let owners: [Int]
@@ -71,11 +75,12 @@ struct Layout {
     init(
         _ diff: Diff, metrics: Metrics, revealed: IndexSet, groups: [ReadingGroup] = [], folded: Set<Int> = [],
         annotations: [Int: [Int]] = [:], annotationHeight: (Int) -> CGFloat = { _ in 0 }, threads: [Int: [Int]],
-        threadHeight: (Int) -> CGFloat
+        threadHeight: (Int) -> CGFloat, brief: Brief? = nil
     ) {
         rows = Self.rows(
             diff, isSplit: metrics.style.isSplit, revealed: revealed, groups: groups, folded: folded,
-            annotations: annotations, threads: threads)
+            annotations: annotations, threads: threads, brief: brief)
+        self.brief = brief
         self.groups = Dictionary(groups.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         owners = Self.owners(groups, count: diff.lines.count)
         let limit = metrics.columns(diff.digits)
@@ -94,6 +99,7 @@ struct Layout {
             case .gap, .hunk, .digest: y += Metrics.gap
             case .annotation(let index): y += annotationHeight(index)
             case .thread(let index): y += threadHeight(index)
+            case .fact(let index): y += brief?.settings[index].height ?? 0
             }
         }
         tops.append(y)
@@ -101,11 +107,11 @@ struct Layout {
 
     static func rows(
         _ diff: Diff, isSplit: Bool, revealed: IndexSet, groups: [ReadingGroup] = [], folded: Set<Int> = [],
-        annotations: [Int: [Int]] = [:], threads: [Int: [Int]]
+        annotations: [Int: [Int]] = [:], threads: [Int: [Int]], brief: Brief? = nil
     ) -> [Row] {
         var composer = Composer(
             diff, isSplit: isSplit, groups: groups, folded: folded, annotations: annotations, threads: threads)
-        return composer.compose(revealed: revealed)
+        return composer.compose(revealed: revealed, brief: brief)
     }
 
     // The group each line belongs to, or -1.
@@ -142,9 +148,14 @@ struct Layout {
             case .pair(let left, let right): left == line || right == line
             case .gap(let range): range.contains(line)
             case .digest(let digest): digest.covers(line)
-            case .hunk, .thread, .annotation: false
+            case .hunk, .thread, .annotation, .fact: false
             }
         }
+    }
+
+    func row(of fact: Brief.Row) -> Int? {
+        guard let brief else { return nil }
+        return rows.firstIndex { if case .fact(let index) = $0 { brief.rows[index] == fact } else { false } }
     }
 
     // The row that names a group. One that moved is named at both ends, so the end nearest to a line is meant.
@@ -180,6 +191,7 @@ private struct Composer {
     private let annotations, threads: [Int: [Int]]
     private var rows: [Layout.Row] = []
     private var run = Run()
+    private var attached: Set<Int> = []
     // The open groups that already have their title above the lines that are being added.
     private var titled: Set<Int> = []
 
@@ -194,12 +206,38 @@ private struct Composer {
         self.folded = folded.isEmpty ? [] : owners.map { $0 >= 0 && folded.contains($0) }
     }
 
-    mutating func compose(revealed: IndexSet) -> [Layout.Row] {
+    mutating func compose(revealed: IndexSet, brief: Brief?) -> [Layout.Row] {
         let shown = visibility(revealed: revealed)
         rows.reserveCapacity(min(diff.lines.count, 4096))
         attach(-1)
-        var (index, edit, hunk) = (0, 0, 0)
-        while index < diff.lines.count {
+        guard let brief else {
+            add(diff.lines.indices, shown)
+            return rows
+        }
+        guard !brief.isFollowed else {
+            rows.append(contentsOf: brief.rows.indices.map(Layout.Row.fact))
+            add(diff.lines.indices, shown)
+            return rows
+        }
+        // Lines wait inside the entries they belong to. What is said about them does not wait with them.
+        let said = Set(annotations.keys).union(threads.keys).filter { $0 >= 0 }.sorted()
+        for (index, row) in brief.rows.enumerated() {
+            if row == .edge { for line in said { attach(line) } }
+            rows.append(.fact(index))
+            guard case .item(let item) = row, let lines = brief.lines[safe: item] ?? nil else { continue }
+            if brief.opened.contains(item) {
+                add(lines, shown)
+            } else {
+                for line in said where lines.contains(line) { attach(line) }
+            }
+        }
+        return rows
+    }
+
+    private mutating func add(_ lines: Range<Int>, _ shown: [Bool]) {
+        var (index, edit, hunk) = (lines.lowerBound, 0, 0)
+        titled = []
+        while index < lines.upperBound {
             while hunk < diff.hunks.count, diff.hunks[hunk] < index { hunk += 1 }
             if hunk < diff.hunks.count, diff.hunks[hunk] == index {
                 close()
@@ -208,8 +246,9 @@ private struct Composer {
             }
             while edit < diff.edits.count, diff.edits[edit].upperBound <= index { edit += 1 }
             if edit < diff.edits.count, diff.edits[edit].contains(index) {
-                add(diff.edits[edit])
-                index = diff.edits[edit].upperBound
+                let part = diff.edits[edit].clamped(to: lines)
+                add(part)
+                index = part.upperBound
                 continue
             }
             if isFolded(index) {
@@ -223,13 +262,14 @@ private struct Composer {
             index += 1
         }
         close()
-        return rows
     }
 
     private func isFolded(_ line: Int) -> Bool { !folded.isEmpty && folded[line] }
     private func owner(of line: Int) -> Int? { owners.isEmpty || owners[line] < 0 ? nil : owners[line] }
 
+    // Lines can belong to more than one entry. What is said about them is said once.
     private mutating func attach(_ line: Int) {
+        guard annotations[line] != nil || threads[line] != nil, attached.insert(line).inserted else { return }
         if let items = annotations[line] { rows.append(contentsOf: items.map(Layout.Row.annotation)) }
         if let items = threads[line] { rows.append(contentsOf: items.map(Layout.Row.thread)) }
     }
@@ -275,7 +315,7 @@ private struct Composer {
     // Within an edit the lines worth reading stay next to each other. A group that folds stands above them when it
     // comes first and below them otherwise, so it never parts what went from what came.
     private mutating func add(_ edit: Range<Int>) {
-        let pairs: [ReadingPlan.Pair] = isSplit ? diff.pairs(in: edit) : edit.map { ($0, nil) }
+        let pairs: [ReadingPlan.Pair] = isSplit ? pairs(in: edit) : edit.map { ($0, nil) }
         guard edit.contains(where: isFolded) else {
             for (left, right) in pairs { add(left, right) }
             return
@@ -298,6 +338,11 @@ private struct Composer {
             add(sides.0, sides.1)
         }
         for owner in later { fold(owner, in: edit) }
+    }
+
+    // The lines of an edit are paired as a whole, so a part of it that stands alone is paired anew.
+    private func pairs(in edit: Range<Int>) -> [ReadingPlan.Pair] {
+        diff.edits.contains(edit) ? diff.pairs(in: edit) : ReadingPlan.pairs(diff.lines, in: edit)
     }
 
     private mutating func fold(_ owner: Int, in edit: Range<Int>) {

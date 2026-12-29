@@ -40,6 +40,7 @@ struct CodeView: NSViewRepresentable {
             AnyView(ExhibitView(exhibit: exhibit, width: width).environment(browser.preferences))
         }
         view.canvas.onLink = { browser.follow($0, from: $1) }
+        view.canvas.onPlace = { browser.open($0, from: $1) }
         view.canvas.onRule = { browser.preferences.rules[$0] = $1 }
         view.canvas.viewed = browser.library.viewed
         view.canvas.onScroll = { browser.isPastTitle = $0 }

@@ -23,6 +23,8 @@ final class Preferences {
     var fontSize: CGFloat { didSet { store.set(Double(fontSize), forKey: "fontSize") } }
     var isSplit: Bool { didSet { store.set(isSplit, forKey: "split") } }
     var rendersDocuments: Bool { didSet { store.set(!rendersDocuments, forKey: "sources") } }
+    var readsMeaning: Bool { didSet { store.set(!readsMeaning, forKey: "plainDiffs") } }
+    var highlightsChanges: Bool { didSet { store.set(!highlightsChanges, forKey: "plainImages") } }
     var rules: Rules {
         didSet {
             store.set(!rules.isOn, forKey: "exact")
@@ -54,6 +56,8 @@ final class Preferences {
         fontSize = size > 0 ? size : 14
         isSplit = store.bool(forKey: "split")
         rendersDocuments = !store.bool(forKey: "sources")
+        readsMeaning = !store.bool(forKey: "plainDiffs")
+        highlightsChanges = !store.bool(forKey: "plainImages")
         rules = Rules(
             isOn: !store.bool(forKey: "exact"), saved: store.dictionary(forKey: "rules") as? [String: Int] ?? [:])
         comparison = store.string(forKey: "comparison").flatMap(Contrast.init) ?? .beside
@@ -70,7 +74,8 @@ final class Preferences {
 
     var style: Style {
         Style(
-            size: fontSize, isSplit: isSplit, rendersDocuments: rendersDocuments, comparison: comparison, rules: rules)
+            size: fontSize, isSplit: isSplit, rendersDocuments: rendersDocuments, readsMeaning: readsMeaning,
+            comparison: comparison, rules: rules)
     }
     var hidden: Set<BetterGitCore.Category> { hidesExcluded ? excluded : [] }
     var sieve: Sieve { Sieve(categories: hidden, folders: concealed) }
