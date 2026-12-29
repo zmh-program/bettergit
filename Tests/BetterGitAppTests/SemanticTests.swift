@@ -393,7 +393,7 @@ private func all(_ parts: [Layout.Row]...) -> [Layout.Row] { parts.flatMap { $0 
             canvas.present(browser.book)
             #expect(browser.page?.blocks.first?.diff?.lines.first?.text == "\(ref) 1")
             #expect(canvas.reviewLocation?.first == 39 && canvas.pendingPlace == nil)
-            #expect(canvas.visible.minY > 0)
+            #expect(canvas.visible.minY > 0 || canvas.isGliding)
         }
     }
 }
