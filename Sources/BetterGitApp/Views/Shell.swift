@@ -20,7 +20,7 @@ struct Shell: View {
 
     var body: some View {
         GeometryReader { panes(in: $0.size.width) }
-            .background { SidebarMaterial() }
+            .background { SidebarMaterial().overlay { Color(nsColor: Theme.wash).allowsHitTesting(false) } }
             .overlay(alignment: .top) {
                 ZStack(alignment: .top) {
                     if browser.showsPalette {

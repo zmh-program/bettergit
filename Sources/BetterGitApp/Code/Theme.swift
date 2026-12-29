@@ -24,6 +24,10 @@ enum Theme {
         appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
             ? NSColor(white: 1, alpha: 0.055) : NSColor(white: 0, alpha: 0.04)
     }
+    // Lies over the material of the sidebar, which is a heavy grey next to white panes. The dark one stays as it is.
+    static let wash = NSColor(name: nil) { appearance in
+        appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua ? .clear : NSColor(white: 1, alpha: 0.6)
+    }
     static let text = NSColor(light: 0x1D1D22, dark: 0xE3E3E6)
     static let secondary = NSColor(light: 0x6A6A72, dark: 0x9C9CA4)
     static let faint = NSColor(light: 0x9D9DA5, dark: 0x6C6C74)
