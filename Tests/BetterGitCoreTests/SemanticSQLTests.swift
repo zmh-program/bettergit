@@ -213,4 +213,36 @@ struct SemanticSQLTests {
         #expect(read.items.map(\.title) == ["logs", "cost", "name"])
         #expect(read.items.last?.location?.endLine == 3)
     }
+
+    @Test func preservesPostgresCastsAndAvoidsRedundantRowText() throws {
+        let sql = """
+            CREATE TABLE logs (
+                payload jsonb DEFAULT '{}'::jsonb NOT NULL,
+                source text DEFAULT 'literal : : value'::text
+            );
+            ALTER TABLE users DROP COLUMN IF EXISTS is_active;
+            ALTER TABLE users RENAME COLUMN nickname TO display_name;
+            DROP INDEX old_key;
+            DROP TABLE unused;
+            """
+        let rows = try #require(SemanticSQL.analyze(SemanticInput(path, after: sql))?.items)
+        let payload = try #require(rows.first { $0.title == "payload" })
+        #expect(payload.after == "jsonb default '{}'::jsonb not null")
+        #expect(payload.detail.isEmpty)
+        #expect(rows.first { $0.title == "source" }?.after == "text default 'literal : : value'::text")
+        #expect(rows.first { $0.title == "is_active" }?.detail == "Drop column")
+        #expect(rows.filter { $0.action == .removed }.count == 3)
+        #expect(rows.allSatisfy { $0.before == nil })
+        #expect(rows.first { $0.title == "nickname" }?.after == "display_name")
+    }
+
+    @Test func keepsActualPreviousDefinitionsEvenWhenTheyMatchTheName() throws {
+        let before = "CREATE TABLE logs(text text, integer integer);"
+        let after = "CREATE TABLE logs(text jsonb);"
+        let rows = try #require(SemanticSQL.analyze(SemanticInput(path, before: before, after: after))?.items)
+        let text = try #require(rows.first { $0.title == "text" })
+        #expect(text.before == "text" && text.after == "jsonb")
+        #expect(text.level == .critical && text.detail == "Column type changed")
+        #expect(rows.first { $0.title == "integer" }?.before == "integer")
+    }
 }

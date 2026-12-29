@@ -56,20 +56,23 @@ private struct Entry {
     let action: SemanticAction
     let level: SemanticLevel
     let location: SemanticLocation
-    let dataType, before, after: String?
+    let dataType, after: String?
 
     func item(replacing previous: Entry? = nil) -> SemanticItem {
         let typeChanged = previous.map { dataType != nil && $0.dataType != dataType } ?? false
-        let detail = typeChanged ? "Column type changed" : key.operation + (signature.cascade ? " · cascade" : "")
+        let detail =
+            if typeChanged { "Column type changed" } else if key.operation == "Column definition" { "" } else {
+                key.operation + (signature.cascade ? " · cascade" : "")
+            }
         return SemanticItem(
             key.name, group: key.group, action: previous == nil || action == .removed ? action : .changed,
-            level: typeChanged ? .critical : level, before: previous?.after ?? before, after: after,
+            level: typeChanged ? .critical : level, before: previous?.after, after: after,
             detail: detail, location: location, related: previous.map { [$0.location] } ?? [])
     }
 
     var removed: SemanticItem {
         SemanticItem(
-            key.name, group: key.group, action: .removed, level: .attention, before: after ?? before,
+            key.name, group: key.group, action: .removed, level: .attention, before: after,
             detail: "Removed SQL: \(key.operation)", location: location)
     }
 }
@@ -112,7 +115,7 @@ private struct Parser {
 
     private mutating func add(
         _ tokens: Tokens, _ group: String, _ name: String, _ operation: String, _ action: SemanticAction,
-        _ level: SemanticLevel = .normal, before: String? = nil, after: String? = nil, type: String? = nil,
+        _ level: SemanticLevel = .normal, after: String? = nil, type: String? = nil,
         cascade: Bool = false
     ) {
         guard let start = tokens.first, let end = tokens.last else { return }
@@ -122,7 +125,7 @@ private struct Parser {
                 signature: Entry.Signature(key: key, sql: tokens.rendered, cascade: cascade),
                 action: action, level: level,
                 location: SemanticLocation(path, side, start.line, endLine: end.endLine),
-                dataType: type, before: before, after: after))
+                dataType: type, after: after))
     }
 
     private mutating func read(_ statement: Tokens) {
@@ -168,7 +171,7 @@ private struct Parser {
                 guard let name = item.name(), item.hasDropEnding else { return unsupported() }
                 add(
                     clause, table ? name : "Indexes", name, table ? "Drop table" : "Drop index", .removed,
-                    table ? .critical : .attention, before: name, cascade: cascade)
+                    table ? .critical : .attention, cascade: cascade)
             }
         } else if !["begin", "commit", "rollback", "start", "set"].contains(statement.first?.value) {
             // Dynamic SQL, procedural bodies and data changes are left to the source reader.
@@ -218,7 +221,7 @@ private struct Parser {
             if sql.consume("index") || sql.consume("key") {
                 sql.consume("if", "exists")
                 guard let name = sql.name(), sql.isEmpty else { return unsupported() }
-                add(clause, table, name, "Drop index", .removed, .attention, before: name)
+                add(clause, table, name, "Drop index", .removed, .attention)
                 return
             }
             let constraint = sql.consume("constraint")
@@ -227,7 +230,7 @@ private struct Parser {
             guard let name = sql.name(), sql.hasDropEnding else { return unsupported() }
             add(
                 clause, table, name, constraint ? "Drop constraint" : "Drop column", .removed,
-                constraint ? .attention : .critical, before: name, cascade: sql.first?.value == "cascade")
+                constraint ? .attention : .critical, cascade: sql.first?.value == "cascade")
         } else if sql.consume("rename") {
             let constraint = sql.consume("constraint")
             sql.consume("column")
@@ -236,7 +239,7 @@ private struct Parser {
                 return unsupported()
             }
             let operation = isTable ? "Rename table" : (constraint ? "Rename constraint" : "Rename column")
-            add(clause, table, name, operation, .changed, .attention, before: name, after: new)
+            add(clause, table, name, operation, .changed, .attention, after: new)
         } else {
             let change = sql.consume("change")
             let modify = !change && sql.consume("modify")
@@ -247,7 +250,7 @@ private struct Parser {
                 guard let target = sql.name(), !sql.isEmpty else { return unsupported() }
                 add(
                     clause, table, name, "Change column", .changed, .attention,
-                    before: name, after: target + " " + sql.rendered, type: sql.dataType)
+                    after: target + " " + sql.rendered, type: sql.dataType)
             } else if !modify && (sql.consume("type") || sql.consume("set", "data", "type")) {
                 guard !sql.isEmpty else { return unsupported() }
                 add(clause, table, name, "Alter column type", .changed, .critical, after: sql.rendered)
@@ -328,7 +331,9 @@ extension Tokens {
         var text = ""
         var previous = ""
         for token in self {
-            if !["", "(", "."].contains(previous), !["(", ")", ",", "."].contains(token.value) { text += " " }
+            if !["", "(", ".", "::"].contains(previous), !["(", ")", ",", ".", "::"].contains(token.value) {
+                text += " "
+            }
             text += token.value
             previous = token.value
         }
@@ -423,6 +428,8 @@ private struct Lexer {
                 guard let close = source.range(of: marker, options: .literal) else { return invalid() }
                 line += source[..<close.upperBound].lazy.filter(\.isNewline).count
                 source = source[close.upperBound...]
+            } else if first == ":" && source.hasPrefix("::") {
+                source = source.dropFirst(2)
             } else if first.isLetter || first.isNumber || first == "_" {
                 word = true
                 source = source.drop(while: { $0.isLetter || $0.isNumber || $0 == "_" || $0 == "$" })
