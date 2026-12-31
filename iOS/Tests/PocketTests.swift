@@ -219,3 +219,25 @@ private actor LocalService: Service {
         #expect(offline.pulls.map(\.id.number) == [1, 2])
     }
 }
+
+@Test @MainActor func visibleCodeSurvivesLeavingBeforeTheDiscussionHasArrived() async throws {
+    try await exercise { reader, api, reopen in
+        await api.delayComments()
+        try reader.open("sample/project#1")
+        try await until { reader.review != nil }
+        #expect(reader.isLoadingReview)
+        reader.closeReview()
+        await api.configure(fail: true)
+        let restored = reopen()
+        try restored.open("sample/project#1")
+        try await until { !restored.isLoadingReview }
+        let partial = try #require(restored.review)
+        #expect(partial.files.count == 1)
+        #expect(partial.warnings.count == 1)
+        #expect(restored.offline)
+        await api.configure()
+        await restored.refreshReview()
+        #expect(restored.review?.warnings.isEmpty == true)
+        #expect(restored.review?.files.first?.comments.count == 1)
+    }
+}

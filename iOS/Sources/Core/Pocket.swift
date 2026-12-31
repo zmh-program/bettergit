@@ -263,7 +263,6 @@ final class Pocket {
 
     private func displayEarly(_ result: Review, stamp: UUID) {
         guard reviewStamp == stamp, !Task.isCancelled else { return }
-        // Only the completed edition is eligible for offline storage.
         present(result, edition: nil)
     }
 

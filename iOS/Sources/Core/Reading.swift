@@ -82,6 +82,12 @@ struct Reading: Sendable {
                         if !matches, let onFiles {
                             let preview = Edition(
                                 pull: metadata, changes: changes, comments: Batch(items: [], warnings: []))
+                            // The user may leave as soon as the first lines appear. A verified
+                            // diff remains readable offline; missing comments must still refresh.
+                            let pending = Batch<ReviewComment>(items: [], warnings: ["Discussion not downloaded yet."])
+                            let snapshot = Edition(pull: metadata, changes: changes, comments: pending)
+                            try? await disk.saveReview(snapshot, scope: scope)
+                            try Task.checkCancellation()
                             try await onFiles(preview.render())
                         }
                     }
