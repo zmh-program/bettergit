@@ -2,3 +2,5 @@
 .DS_Store
 Better Git.app/
 .swiftpm/
+xcuserdata/
+DerivedData/
