@@ -9,15 +9,12 @@ final class Faces {
     private let images = NSCache<NSURL, UIImage>()
     private var requests: [URL: Task<UIImage?, Never>] = [:]
     private let session: URLSession
+    private let saved = URLCache(
+        memoryCapacity: 4 << 20, diskCapacity: 80 << 20, directory: URL.cachesDirectory.appending(path: "Pictures"))
 
     private init() {
         let configuration = URLSessionConfiguration.default
-        configuration.urlCache = URLCache(
-            memoryCapacity: 4 << 20, diskCapacity: 80 << 20,
-            directory: URL.cachesDirectory.appending(path: "Pictures"))
-        configuration.requestCachePolicy =
-            ProcessInfo.processInfo.environment["BETTERGIT_OFFLINE"] == "1"
-            ? .returnCacheDataDontLoad : .returnCacheDataElseLoad
+        configuration.urlCache = nil
         configuration.httpCookieStorage = nil
         configuration.httpShouldSetCookies = false
         configuration.timeoutIntervalForRequest = 20
@@ -31,10 +28,8 @@ final class Faces {
     func image(_ url: URL, width: CGFloat) async -> UIImage? {
         if let image = cached(url) { return image }
         if let request = requests[url] { return await request.value }
-        let request = Task { [session] () -> UIImage? in
-            guard let (data, response) = try? await session.data(from: url),
-                (response as? HTTPURLResponse)?.statusCode == 200, let image = UIImage(data: data)
-            else { return nil }
+        let request = Task { [session, saved] () -> UIImage? in
+            guard let data = await Self.data(url, session, saved), let image = UIImage(data: data) else { return nil }
             let scale = min(width * 3 / max(image.size.width * image.scale, 1), 1)
             let size = CGSize(width: image.size.width * scale, height: image.size.height * scale)
             return await image.byPreparingThumbnail(ofSize: size) ?? image
@@ -47,6 +42,18 @@ final class Faces {
             images.setObject(image, forKey: url as NSURL, cost: cost)
         }
         return image
+    }
+
+    // A picture is kept under the address that was asked for, as the one of a project leads on to another.
+    @concurrent private static func data(_ url: URL, _ session: URLSession, _ saved: URLCache) async -> Data? {
+        let request = URLRequest(url: url)
+        if let found = saved.cachedResponse(for: request) { return found.data }
+        guard ProcessInfo.processInfo.environment["BETTERGIT_OFFLINE"] != "1",
+            let (data, response) = try? await session.data(for: request),
+            (response as? HTTPURLResponse)?.statusCode == 200
+        else { return nil }
+        saved.storeCachedResponse(CachedURLResponse(response: response, data: data), for: request)
+        return data
     }
 
     static func owner(of project: Project) -> URL? {
