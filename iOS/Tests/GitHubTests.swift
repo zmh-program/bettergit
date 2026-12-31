@@ -81,7 +81,8 @@ import Testing
         #expect(conversation.items[3].replyTo == code.id && !conversation.items[3].outdated)
         #expect(conversation.items[4].outdated && conversation.items[4].line == nil)
         #expect(!conversation.items[5].outdated && conversation.items[5].line == nil)
-        #expect(conversation.items[0].url == nil && conversation.items[0].avatar == nil)
+        #expect(conversation.items[0].url == nil)
+        #expect(conversation.items[0].avatar?.absoluteString == "https://example.org:8443/avatar.png?size=128")
         #expect(conversation.items[1].url?.host == "github.com")
     }
 
@@ -225,7 +226,7 @@ import Testing
                 finish(
                     """
                     [{"id":4,"created_at":"2026-12-01T12:00:00Z","body":"Discussion","html_url":"file:///wrong",
-                    "user":{"login":"someone","avatar_url":"https://example.org/no"}}]
+                    "user":{"login":"someone","avatar_url":"https://example.org:8443/avatar.png?size=128"}}]
                     """)
             case "pulls/7/reviews":
                 finish(

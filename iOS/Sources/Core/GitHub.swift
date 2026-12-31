@@ -293,11 +293,11 @@ extension GitHub {
         let login: String
         let avatarUrl: String?
 
-        var avatar: URL? { GitHub.link(avatarUrl, host: "avatars.githubusercontent.com") }
+        var avatar: URL? { ReviewMedia.url(avatarUrl) }
     }
 
-    private static func link(_ text: String?, host: String) -> URL? {
-        guard let text, let url = URL(string: text), url.scheme == "https", url.host == host,
+    private static func commentURL(_ text: String?) -> URL? {
+        guard let text, let url = URL(string: text), url.scheme == "https", url.host == "github.com",
             url.user == nil, url.password == nil, url.port == nil
         else { return nil }
         return url
@@ -370,7 +370,7 @@ extension GitHub {
                 body: body, path: inline ? path : nil, line: inline ? line : nil, startLine: inline ? startLine : nil,
                 isLeft: side == "LEFT", replyTo: inReplyToId.map { "\(Channel.inline.idPrefix)\($0)" },
                 outdated: inline && inReplyToId == nil && line == nil && subjectType != "file",
-                url: GitHub.link(htmlUrl, host: "github.com"))
+                url: GitHub.commentURL(htmlUrl))
         }
     }
 }

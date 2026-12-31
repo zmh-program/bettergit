@@ -104,7 +104,7 @@ struct Library: View {
                                 dismiss()
                             } label: {
                                 HStack(spacing: 11) {
-                                    Avatar(name: project.name, url: Faces.owner(of: project), size: 26, isRound: false)
+                                    Avatar(name: project.name, url: project.picture, size: 26, isRound: false)
                                     Text(project.slug).foregroundStyle(Color.ink).lineLimit(1).truncationMode(.middle)
                                     Spacer(minLength: 0)
                                     if project == pocket.selected {

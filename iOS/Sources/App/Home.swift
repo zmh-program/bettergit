@@ -200,7 +200,7 @@ private struct ProjectStrip: View {
                             pocket.select(project)
                         } label: {
                             HStack(spacing: 7) {
-                                Avatar(name: project.name, url: Faces.owner(of: project), size: 20, isRound: false)
+                                Avatar(name: project.name, url: project.picture, size: 20, isRound: false)
                                 Text(project.name).font(.subheadline.weight(.medium))
                                     .foregroundStyle(isSelected ? Color.ink : .muted).lineLimit(1)
                             }

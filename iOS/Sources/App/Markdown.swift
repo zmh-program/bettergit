@@ -2,28 +2,47 @@ import SwiftUI
 
 @MainActor
 struct Markdown {
-    indirect enum Node {
+    // Pictures are read where they stand among the words.
+    enum Part {
         case text(AttributedString)
-        case heading(Int, AttributedString)
+        case media(Media)
+
+        var hasWords: Bool {
+            guard case .text(let text) = self else { return false }
+            return text.characters.contains { $0.isLetter || $0.isNumber }
+        }
+
+        fileprivate static func weight(_ parts: [Part]) -> Int {
+            let isPicture = !parts.contains(where: \.hasWords)
+            return parts.reduce(0) { sum, part in
+                switch part {
+                case .text(let text): sum + text.characters.count
+                case .media(let media): sum + (isPicture && media.size(nil).map(Media.isSmall) != true ? 260 : 10)
+                }
+            }
+        }
+    }
+
+    indirect enum Node {
+        case text([Part])
+        case heading(Int, [Part])
         case code(String, language: String)
         case quote([Node], title: String?)
         case list([(marker: String, content: [Node])])
-        case table([[AttributedString]])
+        case table([[[Part]]])
         case details(String, [Node])
-        case image(String, URL)
         case rule
 
         // About how much room it takes, in characters.
         fileprivate var weight: Int {
             switch self {
-            case .text(let text): text.characters.count
-            case .heading(_, let text): text.characters.count + 40
+            case .text(let parts): Part.weight(parts)
+            case .heading(_, let parts): Part.weight(parts) + 40
             case .code(let code, _): code.split(separator: "\n", omittingEmptySubsequences: false).count * 42
             case .quote(let nodes, _): nodes.reduce(0) { $0 + $1.weight }
             case .list(let items): items.reduce(0) { $0 + max($1.content.reduce(0) { $0 + $1.weight }, 40) }
             case .table(let rows): rows.count * 60
             case .details: 40
-            case .image: 260
             case .rule: 20
             }
         }
@@ -43,17 +62,57 @@ struct Markdown {
             nodes = entry.nodes
             return
         }
-        let text = source.replacing("\r\n", with: "\n").replacing(/<!--[\s\S]*?-->/, with: "")
-        let options = AttributedString.MarkdownParsingOptions(
-            interpretedSyntax: .full, failurePolicy: .returnPartiallyParsedIfPossible)
-        let parsed = (try? AttributedString(markdown: text, options: options)) ?? AttributedString(text)
-        let pieces = parsed.runs.map { run in
-            Piece(
-                path: run.presentationIntent?.components.reversed() ?? [], text: AttributedString(parsed[run.range]),
+        var text = source.replacing("\r\n", with: "\n")
+        // The system leaves nothing behind for a linked picture without a title. A character that the text does not have
+        // holds its place, and is taken out of every piece again, as code reads the same.
+        var mark: Character?
+        if text.contains("[![]") {
+            let used = Set(text.unicodeScalars)
+            mark = (0xE000...0xF8FF).lazy.compactMap(Unicode.Scalar.init).first { !used.contains($0) }.map(
+                Character.init)
+        }
+        if let mark { text = text.replacing("[![]", with: "[![\(mark)]") }
+        let parsed = Self.parse(text)
+        let lines = text.split(separator: "\n", omittingEmptySubsequences: false)
+        let pieces = parsed.runs.flatMap { run in
+            var words = AttributedString(parsed[run.range])
+            while let mark, let index = words.characters.firstIndex(of: mark) { words.characters.remove(at: index) }
+            let piece = Piece(
+                path: run.presentationIntent?.components.reversed() ?? [], text: words,
                 intent: run.inlinePresentationIntent ?? [], image: run.imageURL)
+            guard let link = run.link, run.imageURL == nil,
+                let place = run.markdownSourcePosition, place.startLine == place.endLine,
+                let line = lines[safe: place.startLine - 1],
+                let inside = String(
+                    line.utf8.dropFirst(place.startColumn - 1).prefix(place.endColumn - place.startColumn + 1)),
+                // Code reads as it is written, and a picture does not.
+                inside.contains("!["), inside != String(parsed[run.range].characters)
+            else { return [piece] }
+            return Self.linked(piece, to: link, inside.filter { $0 != mark }, text)
         }
         nodes = Self.build(pieces[...], depth: 0)
         Self.cache.setObject(Entry(nodes), forKey: source as NSString)
+    }
+
+    private static func parse(_ text: String) -> AttributedString {
+        let options = AttributedString.MarkdownParsingOptions(
+            interpretedSyntax: .full, failurePolicy: .returnPartiallyParsedIfPossible,
+            appliesSourcePositionAttributes: true)
+        return (try? AttributedString(markdown: text, options: options)) ?? AttributedString(text)
+    }
+
+    // The system leaves out the pictures inside a link and only keeps their titles, so what the link is around is read
+    // again by itself, with the addresses that are listed elsewhere in the text.
+    private static func linked(_ piece: Piece, to link: URL, _ source: String, _ text: String) -> [Piece] {
+        let addresses = text.matches(of: /(?m)^ {0,3}\[[^\]\n]+\]:.*$/).map { String($0.0) }
+        let parsed = parse(([source, ""] + addresses).joined(separator: "\n"))
+        return parsed.runs.map { run in
+            var text = AttributedString(parsed[run.range])
+            text.link = link
+            return Piece(
+                path: piece.path, text: text, intent: piece.intent.union(run.inlinePresentationIntent ?? []),
+                image: run.imageURL)
+        }
     }
 
     // The nodes that fit a budget of characters. The first one is always whole.
@@ -103,24 +162,17 @@ struct Markdown {
     private static func node(_ kind: PresentationIntent.Kind, _ pieces: ArraySlice<Piece>, depth: Int) -> [Node] {
         switch kind {
         case .paragraph:
-            // A picture stands on its own wherever it is, and the words around it stay together.
-            let images = pieces.compactMap { piece -> Node? in
-                if let url = piece.image { return .image(piece.string == "\u{FFFC}" ? "" : piece.string, url) }
-                return piece.intent.contains(.inlineHTML) ? image(in: piece.string) : nil
-            }
-            let text = inline(pieces.filter { $0.image == nil })
-            return (text.characters.isEmpty ? [] : [.text(text)]) + images
+            let parts = inline(pieces)
+            return parts.isEmpty ? [] : [.text(parts)]
         case .header(let level): return [.heading(level, inline(pieces))]
         case .codeBlock(let language):
             let code = pieces.map(\.string).joined()
             return [.code(code.hasSuffix("\n") ? String(code.dropLast()) : code, language: language ?? "")]
         case .blockQuote:
             var content = build(pieces, depth: depth + 1)
-            guard case .text(var text)? = content.first,
-                let alert = String(text.characters).prefixMatch(of: /\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]\s*/)
+            guard let alert = beginning(content).prefixMatch(of: /\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]\s*/)
             else { return [.quote(content, title: nil)] }
-            text.removeSubrange(text.startIndex..<text.index(text.startIndex, offsetByCharacters: alert.0.count))
-            if text.characters.isEmpty { content.removeFirst() } else { content[0] = .text(text) }
+            drop(alert.0.count, from: &content)
             return [.quote(content, title: alert.1.capitalized)]
         case .thematicBreak: return [.rule]
         case .orderedList, .unorderedList:
@@ -130,13 +182,10 @@ struct Markdown {
                 if case .listItem(let ordinal) = item.first?.path[safe: depth + 1]?.kind, kind == .orderedList {
                     marker = "\(ordinal)."
                 }
-                if case .text(var text)? = content.first {
-                    for (prefix, symbol) in [("[ ] ", "☐"), ("[x] ", "☑"), ("[X] ", "☑")]
-                    where String(text.characters.prefix(4)) == prefix {
-                        text.removeSubrange(text.startIndex..<text.index(text.startIndex, offsetByCharacters: 4))
-                        content[0] = .text(text)
-                        marker = symbol
-                    }
+                let start = beginning(content).prefix(4)
+                if let symbol = ["[ ] ": "☐", "[x] ": "☑", "[X] ": "☑"][start] {
+                    drop(4, from: &content)
+                    marker = symbol
                 }
                 return (marker, content)
             }
@@ -163,61 +212,146 @@ struct Markdown {
         return result
     }
 
-    private static func inline(_ pieces: some Sequence<Piece>) -> AttributedString {
-        var result = AttributedString()
+    private static func beginning(_ nodes: [Node]) -> String {
+        guard case .text(let parts)? = nodes.first, case .text(let text)? = parts.first else { return "" }
+        return String(text.characters)
+    }
+
+    private static func drop(_ count: Int, from nodes: inout [Node]) {
+        guard case .text(var parts)? = nodes.first, case .text(let text)? = parts.first else { return }
+        parts[0] = .text(AttributedString(text[text.index(text.startIndex, offsetByCharacters: count)...]))
+        parts = trimmed(parts)
+        if parts.isEmpty { nodes.removeFirst() } else { nodes[0] = .text(parts) }
+    }
+
+    static func trimmed(_ parts: [Part]) -> [Part] {
+        var parts = parts
+        if case .text(let text)? = parts.first {
+            guard let start = text.characters.firstIndex(where: { !$0.isWhitespace }) else {
+                return trimmed(Array(parts.dropFirst()))
+            }
+            parts[0] = .text(AttributedString(text[start...]))
+        }
+        if case .text(let text)? = parts.last {
+            guard let end = text.characters.lastIndex(where: { !$0.isWhitespace }) else {
+                return trimmed(Array(parts.dropLast()))
+            }
+            parts[parts.count - 1] = .text(AttributedString(text[...end]))
+        }
+        return parts
+    }
+
+    private static func inline(_ pieces: some Sequence<Piece>) -> [Part] {
+        var parts: [Part] = []
+        var words = AttributedString()
+        var link: URL?
+        func add(_ media: Media) {
+            if !words.characters.isEmpty { parts.append(.text(words)) }
+            words = AttributedString()
+            parts.append(.media(media))
+        }
         for piece in pieces {
             var text = piece.text
             text.presentationIntent = nil
             text.imageURL = nil
-            if piece.intent.contains(.softBreak) || piece.intent.contains(.lineBreak) {
+            text.markdownSourcePosition = nil
+            if let image = piece.image {
+                let title = piece.string.replacing("\u{FFFC}", with: "")
+                if let url = ReviewMedia.url(image.absoluteString) {
+                    add(Media(title: title, url: url, link: text.link ?? link))
+                    continue
+                }
+                text = AttributedString(title)
+            } else if piece.intent.contains(.softBreak) || piece.intent.contains(.lineBreak) {
                 text = AttributedString("\n")
             } else if piece.intent.contains(.inlineHTML) {
-                guard piece.string.lowercased().hasPrefix("<br") else { continue }
-                text = AttributedString("\n")
+                let tag = piece.string.lowercased()
+                if tag.hasPrefix("<img") {
+                    let (media, title) = media(in: piece.string, link: link)
+                    if let media { add(media) } else { words += AttributedString(title) }
+                } else if tag.hasPrefix("<br") {
+                    words += AttributedString("\n")
+                } else if tag.firstMatch(of: /^<\/?a\b/) != nil {
+                    link = attributes(of: piece.string)["href"].flatMap(URL.init(string:))
+                }
+                continue
             }
             if piece.intent.contains(.code) { text.backgroundColor = .plate }
+            if text.link == nil, let link { text.link = link }
             if text.link != nil { text.foregroundColor = .attention }
-            result += text
+            // Blanks after a picture count once, as in a browser.
+            if words.characters.isEmpty, !piece.intent.contains(.code), case .media? = parts.last {
+                while text.characters.starts(with: "  ") { text.characters.removeFirst() }
+            }
+            words += text
         }
-        while let first = result.characters.first, first.isWhitespace { result.characters.removeFirst() }
-        while let last = result.characters.last, last.isWhitespace { result.characters.removeLast() }
-        return result
+        return trimmed(parts + [.text(words)])
     }
 
-    private static func image(in tag: String) -> Node? {
-        guard tag.lowercased().hasPrefix("<img"),
-            let source = tag.firstMatch(of: /src\s*=\s*["']([^"']+)["']/.ignoresCase()),
-            let url = URL(string: String(source.1))
-        else { return nil }
-        let title = tag.firstMatch(of: /alt\s*=\s*["']([^"']*)["']/.ignoresCase()).map { String($0.1) }
-        return .image(title ?? "", url)
+    private static func attributes(of tag: String) -> [String: String] {
+        var values: [String: String] = [:]
+        for match in tag.matches(of: /([\w-]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+))/) {
+            values[match.1.lowercased()] = decoded(String(match.2 ?? match.3 ?? match.4 ?? ""))
+        }
+        return values
+    }
+
+    private static func media(in tag: String, link: URL?) -> (media: Media?, title: String) {
+        let values = attributes(of: tag)
+        // A share of the page is not a size.
+        func measure(_ name: String) -> CGFloat? {
+            guard let value = values[name], !value.hasSuffix("%") else { return nil }
+            return Double(value.prefix { $0.isNumber || $0 == "." }).flatMap { $0 > 0 ? CGFloat($0) : nil }
+        }
+        let title = values["alt"] ?? ""
+        let media = ReviewMedia.url(values["src"]).map {
+            Media(title: title, url: $0, width: measure("width"), height: measure("height"), link: link)
+        }
+        return (media, title)
+    }
+
+    private static func decoded(_ text: String) -> String {
+        [("&nbsp;", " "), ("&lt;", "<"), ("&gt;", ">"), ("&quot;", "\""), ("&#39;", "'"), ("&amp;", "&")]
+            .reduce(text) { $0.replacing($1.0, with: $1.1) }
     }
 
     private static func html(_ source: String, _ stack: inout [(title: String, nodes: [Node])]) {
-        var rest = source[...]
-        var text = ""
-        func strip(_ value: some StringProtocol) -> String {
-            String(value).replacing(/<[^>]*>/, with: "").replacing("&nbsp;", with: " ").replacing("&lt;", with: "<")
-                .replacing("&gt;", with: ">").replacing("&amp;", with: "&")
-                .trimmingCharacters(in: .whitespacesAndNewlines)
+        var rest = source.replacing(/<!--[\s\S]*?(?:-->|\z)/, with: "")[...]
+        var parts: [Part] = []
+        var link: URL?
+        func plain(_ value: Substring) -> String {
+            decoded(String(value).replacing(/<[^>]*>/, with: "").replacing(/[ \t]*\n\s*/, with: "\n"))
+        }
+        func add(_ value: String) {
+            guard !value.isEmpty else { return }
+            // The line breaks between tags only set the source in order.
+            var text = AttributedString(value.allSatisfy(\.isWhitespace) ? " " : value)
+            if let link { (text.link, text.foregroundColor) = (link, .attention) }
+            parts.append(.text(text))
         }
         func flush() {
-            let content = strip(text)
-            if !content.isEmpty { stack[stack.count - 1].nodes.append(.text(AttributedString(content))) }
-            text = ""
+            let content = trimmed(parts)
+            if !content.isEmpty { stack[stack.count - 1].nodes.append(.text(content)) }
+            parts = []
         }
-        while let match = rest.firstMatch(of: /<(\/?)(details|summary|img)\b[^>]*>/.ignoresCase()) {
-            text += rest[..<match.range.lowerBound]
+        let tag = /<(\/?)(details|summary|img|a|br)\b(?:"[^"]*"|'[^']*'|[^>"'])*>/.ignoresCase()
+        while let match = rest.firstMatch(of: tag) {
+            add(plain(rest[..<match.range.lowerBound]))
             rest = rest[match.range.upperBound...]
             let isClosing = !match.1.isEmpty
             switch match.2.lowercased() {
             case "img":
-                flush()
-                if let node = image(in: String(match.0)) { stack[stack.count - 1].nodes.append(node) }
+                let (media, title) = media(in: String(match.0), link: link)
+                if let media { parts.append(.media(media)) } else { add(title) }
+            case "a": link = attributes(of: String(match.0))["href"].flatMap(URL.init(string:))
+            case "br": parts.append(.text(AttributedString("\n")))
             case "summary":
                 guard !isClosing else { continue }
                 let end = rest.firstMatch(of: /<\/summary>/.ignoresCase())?.range ?? rest.endIndex..<rest.endIndex
-                if stack.count > 1 { stack[stack.count - 1].title = strip(rest[..<end.lowerBound]) }
+                if stack.count > 1 {
+                    stack[stack.count - 1].title = plain(rest[..<end.lowerBound])
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                }
                 rest = rest[end.upperBound...]
             default:
                 flush()
@@ -229,7 +363,7 @@ struct Markdown {
                 }
             }
         }
-        text += rest
+        add(plain(rest))
         flush()
     }
 }
@@ -289,10 +423,10 @@ private struct NodeView: View {
 
     var body: some View {
         switch node {
-        case .text(let text): prose(text, .subheadline)
-        case .heading(let level, let text):
-            prose(text, level == 1 ? .title3 : level == 2 ? .headline : .subheadline, .semibold).padding(.top, 4)
-                .accessibilityAddTraits(.isHeader)
+        case .text(let parts): Phrase(parts: parts)
+        case .heading(let level, let parts):
+            Phrase(parts: parts, style: level == 1 ? .title3 : level == 2 ? .headline : .subheadline, weight: .semibold)
+                .padding(.top, 4).accessibilityAddTraits(.isHeader)
         case .code(let code, let language): CodeBlock(code: code, language: language)
         case .quote(let nodes, let title):
             VStack(alignment: .leading, spacing: 6) {
@@ -316,25 +450,21 @@ private struct NodeView: View {
             }
         case .table(let rows): table(rows)
         case .details(let title, let nodes): Details(title: title, nodes: nodes, id: id)
-        case .image(let title, let url): Picture(title: title, url: url)
         case .rule: Rectangle().fill(Color.hairline).frame(height: 1).padding(.vertical, 4)
         }
     }
 
-    private func prose(_ text: AttributedString, _ font: Font, _ weight: Font.Weight = .regular) -> some View {
-        Text(text).font(font.weight(weight)).lineSpacing(3).textSelection(.enabled)
-            .fixedSize(horizontal: false, vertical: true)
-    }
-
     // A table is the one thing that has a width of its own, so it scrolls while the page around it stays.
-    private func table(_ rows: [[AttributedString]]) -> some View {
+    private func table(_ rows: [[[Markdown.Part]]]) -> some View {
         ScrollView(.horizontal) {
             Grid(alignment: .topLeading, horizontalSpacing: 16, verticalSpacing: 8) {
                 ForEach(rows.indices, id: \.self) { row in
                     GridRow {
                         ForEach(rows[row].indices, id: \.self) { column in
-                            Text(rows[row][column]).font(.footnote.weight(row == 0 ? .semibold : .regular))
-                                .frame(maxWidth: 240, alignment: .leading)
+                            Narrow(limit: 240) {
+                                Phrase(
+                                    parts: rows[row][column], style: .footnote, weight: row == 0 ? .semibold : .regular)
+                            }
                         }
                     }
                     if row < rows.count - 1 {
