@@ -383,10 +383,10 @@ final class ReaderController: UIViewController {
             goal = target
             return table.setContentOffset(CGPoint(x: 0, y: end()), animated: true)
         }
-        for _ in 0..<8 {
+        // Setting the place it is at already would stop a page that is still running.
+        for _ in 0..<8 where abs(end() - table.contentOffset.y) >= 0.5 {
             table.setContentOffset(CGPoint(x: 0, y: end()), animated: false)
             table.layoutIfNeeded()
-            if abs(end() - table.contentOffset.y) < 0.5 { break }
         }
         report()
         remember()
@@ -488,6 +488,7 @@ final class ReaderController: UIViewController {
         let header = table.headerView(forSection: index + 1) as? FileHeader
         header?.turn(!isFolded, animated: false)
         header?.turn(isFolded, animated: true)
+        UIAccessibility.post(notification: .layoutChanged, argument: header?.contentView)
     }
 
     func foldAll(_ isFolded: Bool) {
