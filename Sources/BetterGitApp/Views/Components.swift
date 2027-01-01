@@ -322,61 +322,118 @@ struct FloatingScroller: NSViewRepresentable {
 // End. It takes the keys when it arrives and nothing else holds them.
 struct KeyScrolling: NSViewRepresentable {
     final class Probe: NSView {
+        private var glide: Spring?
+        private var glided: CGFloat = 0
+        private var pressMonitor: Any?
+        private lazy var ticker = Ticker(self) { [weak self] in self?.glide(by: $0) ?? false }
+
         override var acceptsFirstResponder: Bool { true }
+        var isGliding: Bool { glide != nil }
 
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
-            if let window, window.firstResponder === window { window.makeFirstResponder(self) }
+            glide = nil
+            pressMonitor.map(NSEvent.removeMonitor)
+            pressMonitor = nil
+            guard let window else { return }
+            if window.firstResponder === window { window.makeFirstResponder(self) }
+            let presses: NSEvent.EventTypeMask = [.leftMouseDown, .rightMouseDown, .otherMouseDown]
+            pressMonitor = NSEvent.addLocalMonitorForEvents(matching: presses) { [weak self] event in
+                self?.catches(event) == true ? nil : event
+            }
+        }
+
+        // A press on what is read stops a page on its way where it is. Returns whether the page was still well on
+        // its way, and the press is the catch and nothing else.
+        func catches(_ event: NSEvent) -> Bool {
+            guard let spring = glide, let window, event.window === window,
+                let document = enclosingScrollView?.documentView,
+                window.contentView?.superview?.hitTest(event.locationInWindow)?.isDescendant(of: document) == true
+            else { return false }
+            glide = nil
+            return abs(spring.target - spring.value) > Motion.arrival
         }
 
         override func keyDown(with event: NSEvent) {
-            if enclosingScrollView?.read(event) != true { super.keyDown(with: event) }
+            if !read(event) { super.keyDown(with: event) }
+        }
+
+        // Moves by the keys that go through something that is read. Returns whether the key was one of them.
+        func read(_ event: NSEvent) -> Bool {
+            guard let clip = enclosingScrollView?.contentView else { return false }
+            let flags = event.modifierFlags.intersection([.command, .control, .option, .shift])
+            let page = max(clip.bounds.height - 64, 40)
+            if event.charactersIgnoringModifiers == " ", flags.isSubset(of: .shift) {
+                turn(by: flags == .shift ? -page : page)
+                return true
+            }
+            guard flags.isSubset(of: .command), let key = event.specialKey else { return false }
+            let isCommand = flags == .command
+            switch key {
+            case .downArrow: move(by: isCommand ? .greatestFiniteMagnitude : 66)
+            case .upArrow: move(by: isCommand ? -.greatestFiniteMagnitude : -66)
+            case .pageDown where !isCommand: turn(by: page)
+            case .pageUp where !isCommand: turn(by: -page)
+            case .home where !isCommand: move(by: -.greatestFiniteMagnitude)
+            case .end where !isCommand: move(by: .greatestFiniteMagnitude)
+            default: return false
+            }
+            return true
+        }
+
+        // A step or a jump starts from where a page on its way has come to, and ends it.
+        private func move(by distance: CGFloat) {
+            guard let clip = enclosingScrollView?.contentView else { return }
+            glide = nil
+            show(reachable(clip.bounds.minY + distance))
+        }
+
+        // A page turns as a glide, which goes on from where it is and at the speed it has when it is sent somewhere
+        // else, so pages turned in a row add up.
+        private func turn(by distance: CGFloat) {
+            guard !Motion.isReduced, let clip = enclosingScrollView?.contentView else { return move(by: distance) }
+            let place = clip.bounds.minY
+            var spring = (isLeft(at: place) ? glide : nil) ?? Spring(value: place, target: place, response: 0.24)
+            spring.target = reachable(spring.target + distance)
+            (glide, glided) = (spring.isSettled ? nil : spring, place)
+            if glide != nil { ticker.start() }
+        }
+
+        @discardableResult func glide(by time: Double) -> Bool {
+            guard var spring = glide, let clip = enclosingScrollView?.contentView else { return false }
+            guard isLeft(at: clip.bounds.minY) else {
+                glide = nil
+                return false
+            }
+            spring.target = reachable(spring.target)
+            spring.advance(by: time)
+            glide = spring.isSettled ? nil : spring
+            let scale = window?.backingScaleFactor ?? 2
+            show(spring.isSettled ? spring.target : (spring.value * scale).rounded() / scale)
+            glided = clip.bounds.minY
+            return glide != nil
+        }
+
+        // Whether a glide is still where its last step left it. Anything else that moves what is read, such as a
+        // hand on the trackpad, ends it.
+        private func isLeft(at place: CGFloat) -> Bool { abs(place - glided) < 0.01 }
+
+        private func reachable(_ y: CGFloat) -> CGFloat {
+            guard let scroll = enclosingScrollView else { return y }
+            let (clip, insets) = (scroll.contentView, scroll.contentInsets)
+            let end = (scroll.documentView?.frame.height ?? 0) + insets.bottom - clip.bounds.height
+            return max(-insets.top, min(y, end))
+        }
+
+        private func show(_ y: CGFloat) {
+            guard let scroll = enclosingScrollView else { return }
+            scroll.contentView.scroll(to: NSPoint(x: scroll.contentView.bounds.minX, y: y))
+            scroll.reflectScrolledClipView(scroll.contentView)
         }
     }
 
     func makeNSView(context: Context) -> Probe { Probe() }
     func updateNSView(_ view: Probe, context: Context) {}
-}
-
-extension NSScrollView {
-    // Moves by the keys that go through something that is read. Returns whether the key was one of them.
-    func read(_ event: NSEvent) -> Bool {
-        let flags = event.modifierFlags.intersection([.command, .control, .option, .shift])
-        let page = max(contentView.bounds.height - 64, 40)
-        if event.charactersIgnoringModifiers == " ", flags.isSubset(of: .shift) {
-            move(by: flags == .shift ? -page : page, isAnimated: true)
-            return true
-        }
-        guard flags.isSubset(of: .command), let key = event.specialKey else { return false }
-        let isCommand = flags == .command
-        switch key {
-        case .downArrow: move(by: isCommand ? .greatestFiniteMagnitude : 66)
-        case .upArrow: move(by: isCommand ? -.greatestFiniteMagnitude : -66)
-        case .pageDown where !isCommand: move(by: page, isAnimated: true)
-        case .pageUp where !isCommand: move(by: -page, isAnimated: true)
-        case .home where !isCommand: move(by: -.greatestFiniteMagnitude)
-        case .end where !isCommand: move(by: .greatestFiniteMagnitude)
-        default: return false
-        }
-        return true
-    }
-
-    private func move(by distance: CGFloat, isAnimated: Bool = false) {
-        let clip = contentView
-        let reach = max(0, (documentView?.frame.height ?? 0) + contentInsets.bottom - clip.bounds.height)
-        let target = NSPoint(x: clip.bounds.minX, y: max(-contentInsets.top, min(clip.bounds.minY + distance, reach)))
-        guard isAnimated, !Motion.isReduced else {
-            clip.scroll(to: target)
-            return reflectScrolledClipView(clip)
-        }
-        NSAnimationContext.runAnimationGroup { context in
-            context.duration = 0.24
-            context.timingFunction = CAMediaTimingFunction(name: .easeOut)
-            clip.animator().setBoundsOrigin(target)
-        } completionHandler: { [weak self] in
-            MainActor.assumeIsolated { self?.reflectScrolledClipView(clip) }
-        }
-    }
 }
 
 struct Delta: View {

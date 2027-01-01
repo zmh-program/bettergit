@@ -90,6 +90,10 @@ enum Motion {
     // Light that comes and goes: a highlight, a hint.
     static let fade = Animation.easeOut(duration: 0.14)
 
+    // How little of a glide is left when it counts as having arrived. A press that stops it sooner is the catch and
+    // nothing else, as what passed under the pointer was not aimed at.
+    static let arrival: CGFloat = 8
+
     // Past the end of where something can go, the hand is followed less and less.
     static func resisted(_ excess: CGFloat, within limit: CGFloat = 48) -> CGFloat {
         excess * limit * 0.55 / (limit + 0.55 * abs(excess))
