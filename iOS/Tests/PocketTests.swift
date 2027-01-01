@@ -36,6 +36,22 @@ private let first = PullID(project: repo, number: 1)
         }
     }
 
+    @Test func aPlaceInTheConversationIsKeptToThePoint() async throws {
+        try await exercise { phone in
+            let pocket = phone.launch()
+            let reader = ReviewModel(first, in: pocket)
+            try await reader.settle()
+            reader.remember(file: "", line: nil, talk: "first", part: 0.4)
+            let again = ReviewModel(first, in: pocket)
+            #expect(again.focusTalk == nil)
+            try await again.settle()
+            #expect(again.focusTalk == "first" && again.focusPart == 0.4 && again.focusLine == nil)
+            // A line has no comment to stand on, and one that is told without a part begins at its top.
+            again.remember(file: "App.swift", line: 2)
+            #expect(reader.focusTalk == nil && reader.focusPart == nil && reader.focusLine == 2)
+        }
+    }
+
     @Test func aReaderThatWasLeftTakesNoLateResponse() async throws {
         try await exercise { phone in
             await phone.api.hold(.pull)

@@ -228,22 +228,17 @@ struct ReaderScreen: View {
         let turns = model.turns
         let place = model.stop.flatMap { stop in turns.lastIndex { $0 <= stop } }
         let position = place.map { "\($0 + 1)/\(turns.count)" } ?? turns.count.grouped
-        return Menu {
-            Button("Next Comment", systemImage: "chevron.down") { model.turn(1) }
-            Button("Previous Comment", systemImage: "chevron.up") { model.turn(-1) }
-            Button("All Comments", systemImage: Icon.thread) { aspect = .comments }
-        } label: {
-            HStack(spacing: 5) {
-                Image(systemName: Icon.thread)
-                if !turns.isEmpty { Text(verbatim: position).monospacedDigit() }
-            }
-            .inBar("Comments, \(position)", Icon.thread)
-        } primaryAction: {
-            model.turn(1)
-        }
+        return HoldButton(
+            symbol: Icon.thread, text: turns.isEmpty ? nil : position, label: "Next Comment",
+            value: turns.isEmpty ? "None" : place == nil ? turns.count.counted("thread") : position,
+            action: { model.turn(1) },
+            menu: [
+                Act("Next Comment", "chevron.down") { model.turn(1) },
+                Act("Previous Comment", "chevron.up") { model.turn(-1) },
+                Act("All Comments", Icon.thread) { aspect = .comments },
+            ]
+        )
         .disabled(turns.isEmpty)
-        .accessibilityLabel("Next Comment")
-        .accessibilityValue(turns.isEmpty ? "None" : place == nil ? turns.count.counted("thread") : position)
     }
 
     // Leads to the first file that is left. From there on it puts the file away that was just read, and goes on with the
@@ -271,6 +266,63 @@ struct SizeControl: View {
             Button("Larger", systemImage: "textformat.size.larger") { resize(1) }
         }
         .menuActionDismissBehavior(.disabled)
+    }
+}
+
+// A button of a bar that acts when it is tapped and offers more when it is held. The menu of SwiftUI with a first action
+// of its own takes the hold and loses the tap in the bar at the bottom, so this is the button of UIKit.
+struct HoldButton: UIViewRepresentable {
+    let symbol: String
+    var text: String?
+    let label, value: String
+    let action: () -> Void
+    let menu: [Act]
+
+    final class Coordinator {
+        var action: () -> Void = {}
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeUIView(context: Context) -> UIButton {
+        let button = UIButton(configuration: .plain())
+        let coordinator = context.coordinator
+        button.addAction(UIAction { _ in coordinator.action() }, for: .primaryActionTriggered)
+        button.preferredMenuElementOrder = .priority
+        // The bar has no room for larger text. Holding a finger on it shows the same in large.
+        button.showsLargeContentViewer = true
+        button.addInteraction(UILargeContentViewerInteraction())
+        button.setContentHuggingPriority(.required, for: .horizontal)
+        button.setContentCompressionResistancePriority(.required, for: .horizontal)
+        return button
+    }
+
+    func updateUIView(_ button: UIButton, context: Context) {
+        context.coordinator.action = action
+        let font = UIFont.systemFont(ofSize: 15)
+        var look = UIButton.Configuration.plain()
+        look.image = UIImage(systemName: symbol, withConfiguration: UIImage.SymbolConfiguration(font: font))
+        look.imagePadding = 5
+        look.contentInsets = NSDirectionalEdgeInsets(top: 0, leading: 10, bottom: 0, trailing: 10)
+        look.baseForegroundColor = .label
+        if let text {
+            let digits = UIFont.monospacedDigitSystemFont(ofSize: 15, weight: .regular)
+            look.attributedTitle = AttributedString(text, attributes: AttributeContainer([.font: digits]))
+        }
+        button.configuration = look
+        button.menu = UIMenu(
+            children: menu.map { act in
+                UIAction(title: act.title, image: UIImage(systemName: act.symbol)) { _ in act.run() }
+            })
+        button.isEnabled = context.environment.isEnabled
+        (button.accessibilityLabel, button.accessibilityValue) = (label, value)
+        button.largeContentTitle = text.map { "\(label), \($0)" } ?? label
+        button.largeContentImage = UIImage(systemName: symbol)
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, uiView button: UIButton, context: Context) -> CGSize? {
+        let size = button.intrinsicContentSize
+        return CGSize(width: size.width, height: max(size.height, 44))
     }
 }
 

@@ -387,6 +387,10 @@ final class Pocket {
         let revision: String
         let file: String
         let line: Int?
+        // What was said about all of it has no file. It is known by its first comment.
+        var talk: String?
+        // How far into that line, comment or title the page stood, as a part of its height.
+        var part: Double?
         let saved: Date
     }
 
@@ -399,9 +403,11 @@ final class Pocket {
 
     func position(in id: String) -> Position? { positions[id] }
 
-    func remember(_ id: String, revision: String, file: String, line: Int?) {
+    func remember(
+        _ id: String, revision: String, file: String, line: Int?, talk: String? = nil, part: Double? = nil
+    ) {
         var saved = positions
-        saved[id] = Position(revision: revision, file: file, line: line, saved: Date())
+        saved[id] = Position(revision: revision, file: file, line: line, talk: talk, part: part, saved: Date())
         if saved.count > 100, let oldest = saved.min(by: { $0.value.saved < $1.value.saved }) {
             saved.removeValue(forKey: oldest.key)
         }

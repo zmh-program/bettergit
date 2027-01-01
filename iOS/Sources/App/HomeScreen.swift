@@ -52,7 +52,9 @@ struct HomeScreen: View {
             ForEach(sections) { section in
                 Section {
                     ForEach(section.pulls) { pull in
-                        PullLink(pull: pull, place: places[pull.id.project], canBeDone: true)
+                        PullLink(
+                            pull: pull, place: places[pull.id.project], canBeDone: true,
+                            leaves: (inbox.showsUnreadOnly, !inbox.showsDone))
                     }
                 } header: {
                     SectionTitle(title: section.kind.title, count: section.pulls.count, isCut: section.isCut).pinned()
@@ -203,7 +205,12 @@ private struct ProjectStrip: View {
     }
 
     private func chip(_ project: Project, unread: Int) -> some View {
-        Button {
+        let name = unread > 0 ? "\(project.name), \(unread) unread" : project.name
+        return Holdable(name: name, room: 4, row: Act.page(project.url)) {
+            [[pin(project)]]
+        } onTouch: {
+            pocket.warm(.project(project))
+        } action: {
             stage.open(.project(project))
         } label: {
             HStack(spacing: 7) {
@@ -217,17 +224,16 @@ private struct ProjectStrip: View {
             .padding(.leading, 9).padding(.trailing, 13)
             .frame(minHeight: 36)
             .background(Color(.secondarySystemFill), in: .capsule)
-            .contentShape(.contextMenuPreview, .capsule)
             .padding(.vertical, 4)
-            .contentShape(.rect)
         }
-        .buttonStyle(Pressable())
-        .warms(.project(project))
-        .contextMenu {
-            Section { PinButton(project: project) }
-            Section { ProjectActions(project: project) }
+    }
+
+    private func pin(_ project: Project) -> Act {
+        let isPinned = pocket.isPinned(project)
+        return Act(isPinned ? "Unpin" : "Pin", isPinned ? "pin.slash" : "pin") {
+            stage.tick()
+            Lift().carry(after: .menu) { pocket.setPinned(project, !isPinned) }
         }
-        .accessibilityLabel(unread > 0 ? "\(project.name), \(unread) unread" : project.name)
     }
 }
 

@@ -38,8 +38,6 @@ final class DiffModel: Readable {
     let source: Source
     private(set) var change: Change?
     private(set) var content: Manuscript?
-    private(set) var focusPath: String?
-    private(set) var focusLine: Int?
     // The commits it is about, the newest first. Lists mostly told already who wrote them, and why.
     var commits: [Commit]? {
         guard let change else { return known }
@@ -123,10 +121,6 @@ final class DiffModel: Readable {
     private func present(_ next: Change, _ turn: Loader.Turn) async throws {
         let result = try await turn.reader.render(next, as: source.key)
         try loader.check(turn)
-        if content == nil {
-            let saved = pocket.position(in: source.key)
-            (focusPath, focusLine) = (saved?.file, saved?.line)
-        }
         pocket.meet(next.commits)
         (change, content) = (next, result)
         // What is new is on the page now.
@@ -147,9 +141,17 @@ final class DiffModel: Readable {
         return result
     }
 
-    func remember(file: String, line: Int?) {
+    // There is no place in what is not there yet.
+    private var left: Pocket.Position? { content == nil ? nil : pocket.position(in: source.key) }
+
+    var focusPath: String? { left?.file }
+    var focusLine: Int? { left?.line }
+    var focusTalk: String? { left?.talk }
+    var focusPart: Double? { left?.part }
+
+    func remember(file: String, line: Int?, talk: String?, part: Double?) {
         guard !loader.hasEnded else { return }
-        pocket.remember(source.key, revision: source.key, file: file, line: line)
+        pocket.remember(source.key, revision: source.key, file: file, line: line, talk: talk, part: part)
     }
 
     func isNew(_ comment: ReviewComment) -> Bool { false }

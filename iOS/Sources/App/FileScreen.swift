@@ -301,15 +301,15 @@ private final class InkController: CodeController, Findable {
 
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
-        finder.end()
+        finder.end(along: transitionCoordinator)
     }
 
     override func lay() {
-        let first = breaks.isEmpty ? nil : tableView.indexPathsForVisibleRows?.first
+        let held = breaks.isEmpty ? nil : hold()
         breaks = inks.map(setting.breaks)
         tableView.reloadData()
         tableView.layoutIfNeeded()
-        if let first { tableView.scrollToRow(at: first, at: .top, animated: false) }
+        if let held { stand(at: held) }
         if let line {
             self.line = nil
             show(line, animated: false)
@@ -352,7 +352,6 @@ private final class InkController: CodeController, Findable {
     }
 
     private var lead: CGFloat { (tableView.bounds.height * 0.18).rounded() }
-    private var top: CGFloat { tableView.contentOffset.y + tableView.adjustedContentInset.top }
 
     private func row(at y: CGFloat) -> Int { tableView.indexPathForRow(at: CGPoint(x: 1, y: y))?.row ?? 0 }
 

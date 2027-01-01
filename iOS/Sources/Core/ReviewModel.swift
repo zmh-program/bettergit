@@ -8,8 +8,11 @@ protocol Readable: AnyObject, Observable {
     var content: Manuscript? { get }
     var isLoading: Bool { get }
     var error: String? { get }
+    // Where it was left, as it is known right now. A page that opens a second time starts where the first one ended.
     var focusPath: String? { get }
     var focusLine: Int? { get }
+    var focusTalk: String? { get }
+    var focusPart: Double? { get }
     // Gets ready what is saved, while a finger still rests on what leads here.
     func warm()
     func start()
@@ -19,10 +22,14 @@ protocol Readable: AnyObject, Observable {
     func resume(now: Date)
     func refresh() async
     func source(_ file: ChangedFile) async throws -> SourceFile
-    func remember(file: String, line: Int?)
+    func remember(file: String, line: Int?, talk: String?, part: Double?)
     func isNew(_ comment: ReviewComment) -> Bool
     func isViewed(_ file: ChangedFile) -> Bool
     func setViewed(_ file: ChangedFile, _ isViewed: Bool)
+}
+
+extension Readable {
+    func remember(file: String, line: Int?) { remember(file: file, line: line, talk: nil, part: nil) }
 }
 
 // One pull request as one reader has it open.
@@ -32,8 +39,6 @@ final class ReviewModel: Readable {
     // What is known about it, also before the rest is there. It is what the review is about, with what only lists tell.
     private(set) var preview: Pull?
     private(set) var review: Review?
-    private(set) var focusPath: String?
-    private(set) var focusLine: Int?
     // Up to when everything was read the last time. What was written since then is new.
     private(set) var lastVisit: Date?
     var isLoading: Bool { loader.isLoading }
@@ -69,7 +74,6 @@ final class ReviewModel: Readable {
     func reopen() {
         stop()
         isVisited = false
-        if let pull = review?.pull { focus(pull) }
     }
 
     // Back in front after a while, or after something went wrong.
@@ -122,15 +126,20 @@ final class ReviewModel: Readable {
         if let review { note(review, edition) }
     }
 
-    private func focus(_ pull: Pull) {
-        let saved = pocket.position(in: id)
-        let matches = saved?.revision == pull.revision
-        focusPath = matches ? saved?.file : nil
-        focusLine = matches ? saved?.line : nil
+    // A place in another version says nothing about this one.
+    private var left: Pocket.Position? {
+        guard let pull = review?.pull, let saved = pocket.position(in: id), saved.revision == pull.revision else {
+            return nil
+        }
+        return saved
     }
 
+    var focusPath: String? { left?.file }
+    var focusLine: Int? { left?.line }
+    var focusTalk: String? { left?.talk }
+    var focusPart: Double? { left?.part }
+
     private func present(_ result: Review, edition: Edition?) {
-        if review?.pull.revision != result.pull.revision { focus(result.pull) }
         preview = result.pull.completed(by: preview)
         self.edition = edition
         review = result
@@ -180,8 +189,8 @@ final class ReviewModel: Readable {
         return result
     }
 
-    func remember(file: String, line: Int?) {
+    func remember(file: String, line: Int?, talk: String?, part: Double?) {
         guard let pull = review?.pull, !loader.hasEnded else { return }
-        pocket.remember(id.id, revision: pull.revision, file: file, line: line)
+        pocket.remember(id.id, revision: pull.revision, file: file, line: line, talk: talk, part: part)
     }
 }

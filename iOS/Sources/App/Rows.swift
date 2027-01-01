@@ -140,6 +140,8 @@ struct PullLink: View {
     let pull: Pull
     var place: String?
     var canBeDone = false
+    // The list it stands in lets go of it once it is read, or once it is done.
+    var leaves: (read: Bool, done: Bool) = (false, false)
     @Environment(Pocket.self) private var pocket
     @Environment(Stage.self) private var stage
     @Environment(\.openURL) private var openURL
@@ -147,12 +149,12 @@ struct PullLink: View {
     var body: some View {
         RowLink(route: .pull(pull.id), room: 12) { PullRow(pull: pull, place: place) }
             .line(from: 32)
-            .swipeActions(edge: .leading) { read.tint(.accentColor) }
-            .swipeActions(edge: .trailing) { if canBeDone { done.tint(.green) } }
+            .swipeActions(edge: .leading) { read(.swipe).tint(.accentColor) }
+            .swipeActions(edge: .trailing) { if canBeDone { done(.swipe).tint(.green) } }
             .contextMenu {
                 ControlGroup {
-                    read
-                    if canBeDone { done }
+                    read(.menu)
+                    if canBeDone { done(.menu) }
                 }
                 RemarkChoice(id: pull.id)
                 Section {
@@ -167,23 +169,41 @@ struct PullLink: View {
             }
     }
 
-    private var read: some View {
+    // Where it is asked from. A row that a swipe takes out of its list leaves with the swipe, which only the system can
+    // do, and it does that for what it takes to be a removal. One that a menu takes out waits until the menu has let go
+    // of it.
+    private enum Origin { case swipe, menu }
+
+    private func read(_ origin: Origin) -> some View {
         let isUnread = pocket.isUnread(pull)
+        let goes = isUnread && leaves.read
         return Button(
-            isUnread ? "Mark as Read" : "Mark as Unread",
-            systemImage: isUnread ? "envelope.open" : "envelope.badge"
+            isUnread ? "Mark as Read" : "Mark as Unread", systemImage: isUnread ? "envelope.open" : "envelope.badge",
+            role: goes && origin == .swipe ? .destructive : nil
         ) {
-            withAnimation {
+            change(goes && origin == .menu) {
                 if isUnread { pocket.ledger.markRead([pull]) } else { pocket.ledger.markUnread(pull) }
             }
         }
     }
 
-    private var done: some View {
+    private func done(_ origin: Origin) -> some View {
         let isDone = pocket.ledger.isDone(pull)
-        return Button(isDone ? "Move to Inbox" : "Done", systemImage: isDone ? "tray.and.arrow.down" : "checkmark") {
+        let goes = !isDone && leaves.done
+        return Button(
+            isDone ? "Move to Inbox" : "Done", systemImage: isDone ? "tray.and.arrow.down" : "checkmark",
+            role: goes && origin == .swipe ? .destructive : nil
+        ) {
             stage.tick()
-            withAnimation { pocket.ledger.setDone(pull, !isDone) }
+            change(goes && origin == .menu) { pocket.ledger.setDone(pull, !isDone) }
+        }
+    }
+
+    private func change(_ waits: Bool, _ change: @escaping () -> Void) {
+        guard waits else { return withAnimation { change() } }
+        Task {
+            try? await Task.sleep(for: Lift.menuTime)
+            withAnimation { change() }
         }
     }
 }
