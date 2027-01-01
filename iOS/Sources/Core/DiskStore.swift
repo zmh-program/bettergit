@@ -16,6 +16,13 @@ actor DiskStore {
     private var retired: Set<String> = []
     private var inventory: [URL: [String: Entry]] = [:]
 
+    // A Mac guards such files as well, so tests and the simulator would fail whenever its screen is locked.
+    #if os(iOS) && !targetEnvironment(simulator)
+        private static let protection = Data.WritingOptions.completeFileProtection
+    #else
+        private static let protection = Data.WritingOptions.completeFileProtectionUntilFirstUserAuthentication
+    #endif
+
     init(root: URL? = nil, byteLimit: Int = 256 * 1_024 * 1_024) {
         self.root =
             root ?? URL.applicationSupportDirectory.appending(path: "BetterGit/Offline-v1", directoryHint: .isDirectory)
@@ -59,7 +66,12 @@ actor DiskStore {
         }
         guard isDirectory(root), isDirectory(folder) else { throw Failure.unexpectedItem }
         try Task.checkCancellation()
-        try data.write(to: file, options: [.atomic, .completeFileProtection])
+        do {
+            try data.write(to: file, options: [.atomic, Self.protection])
+        } catch CocoaError.fileWriteNoPermission {
+            // The phone was locked in the meantime. What is not saved now is loaded again.
+            throw CancellationError()
+        }
         inventory[folder]?[name] = Entry(name: name, bytes: data.count, used: Date())
         try trim(folder, keeping: name)
     }
@@ -68,6 +80,20 @@ actor DiskStore {
         let folder = directory(scope)
         return !retired.contains(scope) && isDirectory(root) && isDirectory(folder)
             && (try? metadata(folder.appending(path: digest(key)))) != nil
+    }
+
+    func usage(scope: String) -> Int {
+        let folder = directory(scope)
+        guard isDirectory(root), isDirectory(folder) else { return 0 }
+        let entries = inventory[folder] ?? (try? index(folder)) ?? [:]
+        return entries.values.reduce(0) { $0 + $1.bytes }
+    }
+
+    // Files are cloned where the disk can, so a second copy takes no room.
+    func copy(from scope: String, to next: String) throws {
+        let (old, new) = (directory(scope), directory(next))
+        guard isDirectory(root), isDirectory(old), !files.fileExists(atPath: new.path) else { return }
+        try files.copyItem(at: old, to: new)
     }
 
     // Login scopes are unique. Outstanding source requests must not recreate a signed-out cache.

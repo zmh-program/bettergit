@@ -3,9 +3,7 @@ import UIKit
 
 extension Project {
     // The picture of who it belongs to.
-    var picture: URL? {
-        slug.split(separator: "/").first.flatMap { URL(string: "https://github.com/\($0).png?size=96") }
-    }
+    var picture: URL? { URL(string: "https://github.com/\(owner).png?size=96") }
 }
 
 // Without a picture it is the first letter, and an empty round while that is not known, so that no letter shows up
@@ -14,7 +12,8 @@ struct Avatar: View {
     let name: String
     let url: URL?
     var isRound = true
-    @ScaledMetric private var size: CGFloat
+    private let base: CGFloat
+    @ScaledMetric private var scaled: CGFloat
     @State private var image: UIImage?
     @State private var isMissing = false
 
@@ -22,8 +21,12 @@ struct Avatar: View {
         self.name = name
         self.url = url.map(Self.sized)
         self.isRound = isRound
-        _size = ScaledMetric(wrappedValue: size, relativeTo: .subheadline)
+        base = size
+        _scaled = ScaledMetric(wrappedValue: size, relativeTo: .subheadline)
     }
+
+    // It grows with the text, but not until there is no room left for a name.
+    private var size: CGFloat { min(scaled, base * 1.5) }
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: isRound ? size / 2 : size * 0.26, style: .continuous)
@@ -32,7 +35,7 @@ struct Avatar: View {
                 Image(uiImage: image).resizable().interpolation(.high)
             } else if isMissing || url == nil {
                 Text(name.prefix(1).uppercased()).font(.system(size: size * 0.46, weight: .semibold))
-                    .foregroundStyle(Color.muted)
+                    .foregroundStyle(.secondary)
             }
         }
         .frame(width: size, height: size)

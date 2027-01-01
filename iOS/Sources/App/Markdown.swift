@@ -115,6 +115,39 @@ struct Markdown {
         }
     }
 
+    // The words alone, for a place that has no room for more, with the code between backticks.
+    var summary: String {
+        func marked(_ code: String) -> String { code.contains("`") ? code : "`\(code)`" }
+        func words(_ parts: [Part]) -> String {
+            parts.map { part in
+                switch part {
+                case .text(let text):
+                    text.runs[\.inlinePresentationIntent].map { intent, range in
+                        let words = String(text.characters[range])
+                        return intent?.contains(.code) == true ? marked(words) : words
+                    }
+                    .joined()
+                case .media(let media): media.title
+                }
+            }.joined()
+        }
+        func words(_ nodes: [Node]) -> String {
+            nodes.map { node in
+                switch node {
+                case .text(let parts), .heading(_, let parts): words(parts)
+                case .code(let code, let language):
+                    (language == "suggestion" ? "Suggested change: " : "") + marked(code)
+                case .quote(let nodes, _): words(nodes)
+                case .list(let items): items.map { words($0.content) }.joined(separator: " ")
+                case .details(let title, _): title
+                case .table, .rule: ""
+                }
+            }
+            .filter { !$0.isEmpty }.joined(separator: " ")
+        }
+        return words(nodes).split(whereSeparator: \.isWhitespace).joined(separator: " ")
+    }
+
     // The nodes that fit a budget of characters. The first one is always whole.
     func opening(_ budget: Int) -> [Node] {
         var left = budget
@@ -246,7 +279,7 @@ struct Markdown {
         var words = AttributedString()
         var link: URL?
         func add(_ media: Media) {
-            if !words.characters.isEmpty { parts.append(.text(words)) }
+            if !words.characters.isEmpty { parts.append(.text(words.sparingCode)) }
             words = AttributedString()
             parts.append(.media(media))
         }
@@ -285,7 +318,7 @@ struct Markdown {
             }
             words += text
         }
-        return trimmed(parts + [.text(words)])
+        return trimmed(parts + [.text(words.sparingCode)])
     }
 
     private static func attributes(of tag: String) -> [String: String] {
@@ -442,8 +475,7 @@ private struct NodeView: View {
             VStack(alignment: .leading, spacing: 6) {
                 ForEach(items.indices, id: \.self) { index in
                     HStack(alignment: .firstTextBaseline, spacing: 7) {
-                        Text(items[index].marker).font(.subheadline).foregroundStyle(Color.muted)
-                            .frame(minWidth: 12, alignment: .trailing)
+                        Marker(text: items[index].marker)
                         NodeStack(nodes: items[index].content, id: "\(id).\(index)")
                     }
                 }
@@ -474,6 +506,21 @@ private struct NodeView: View {
             }
         }
         .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
+    }
+}
+
+private struct Marker: View {
+    let text: String
+
+    var body: some View {
+        Group {
+            switch text {
+            case "☑": Image(systemName: "checkmark.square").accessibilityLabel("Completed")
+            case "☐": Image(systemName: "square").accessibilityLabel("Not completed")
+            default: Text(text)
+            }
+        }
+        .font(.subheadline).foregroundStyle(Color.muted).frame(minWidth: 12, alignment: .trailing)
     }
 }
 
@@ -518,8 +565,8 @@ private struct CodeBlock: View {
             if isSuggestion {
                 Text("Suggested change").font(.footnote.weight(.medium)).foregroundStyle(Color.added)
             }
-            Text(Self.highlight(code, language)).font(.caption.monospaced()).lineSpacing(3).textSelection(.enabled)
-                .fixedSize(horizontal: false, vertical: true)
+            Text(Self.highlight(code, language)).font(.caption.monospaced()).lineSpacing(3).typesettingLanguage(.code)
+                .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 9)

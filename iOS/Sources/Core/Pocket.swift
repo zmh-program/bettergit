@@ -2,304 +2,336 @@ import Foundation
 import Network
 import Observation
 
+// What the screens share: the account, its service, what is saved on this phone and whether GitHub can be reached.
+// What a single screen shows is kept by a model of its own.
 @MainActor @Observable
 final class Pocket {
-    private(set) var projects: [Project] = []
-    private(set) var selected: Project?
-    private(set) var pulls: [Pull] = []
-    private(set) var canLoadMore = false
-    private(set) var isLoadingList = false
-    private(set) var listError: String?
-    private(set) var account: String?
+    private(set) var account: Account?
+    // The Keychain was read, so it is known who is asking.
+    private(set) var isReady = false
+    private(set) var trouble: String?
+    // GitHub turned the token down. What is saved can still be read.
+    private(set) var isRejected = false
     private(set) var offline = false
+    // Low Data Mode is on.
+    private(set) var isConstrained = false
+    private(set) var reconnections = 0
+    private(set) var pinned: [Project] = []
+    // What was opened on this phone, the last one first.
+    private(set) var visited: [Project] = []
+    private(set) var ledger: Ledger
+    // Another account is another session. A new token for the same one is not.
+    private(set) var session = UUID()
+    private(set) var renewals = 0
+    // Counts how often the person was where GitHub asks what the app may read.
+    private(set) var choices = 0
+    // The Inbox is saved before it is read. Whoever is signed in, this is a choice for the phone.
+    var downloadsInbox: Bool {
+        didSet {
+            defaults.set(downloadsInbox, forKey: "downloadsInbox")
+            if !downloadsInbox { downloads.stop() }
+        }
+    }
 
-    private(set) var active: PullID?
-    private(set) var preview: Pull?
-    private(set) var review: Review?
-    private(set) var isLoadingReview = false
-    private(set) var reviewError: String?
-    private(set) var focusPath: String?
-    private(set) var focusLine: Int?
-
-    private let defaults: UserDefaults
-    private let disk: DiskStore
-    @ObservationIgnored private var reader: Reading
+    let disk: DiskStore
+    // nil when only a token can sign in.
+    let flow: DeviceFlow?
+    private let installation: URL?
+    @ObservationIgnored let downloads = Downloads()
+    @ObservationIgnored private(set) var reading: Reading
+    @ObservationIgnored private let defaults: UserDefaults
+    @ObservationIgnored private let keyring: any Keyring
+    @ObservationIgnored private let connect: @Sendable (Login?, GitHub.Renewal?) -> any Service
+    @ObservationIgnored private let watchesNetwork: Bool
+    @ObservationIgnored private var login: Login?
+    // The Keychain has what is known here. It refuses while the phone is locked.
+    @ObservationIgnored private var isStored = true
+    @ObservationIgnored private var exchange: (scope: String, task: Task<String, any Error>)?
     @ObservationIgnored private var boot: Task<Void, Never>?
-    @ObservationIgnored private var listJob: Task<Void, Never>?
-    @ObservationIgnored private var reviewJob: Task<Void, Never>?
-    @ObservationIgnored private var listStamp = UUID()
-    @ObservationIgnored private var reviewStamp = UUID()
-    @ObservationIgnored private var status: Connection?
-    @ObservationIgnored private var pending: ReviewLink?
-    @ObservationIgnored private var ready = false
-    @ObservationIgnored private var started = false
-    @ObservationIgnored private var authenticating = false
-    @ObservationIgnored private var page = 1
-    @ObservationIgnored private var lastEdition: Edition?
-    private let injected: Bool
+    // Reads what the last start left behind.
+    @ObservationIgnored private var warming: Task<Void, Never>?
+    @ObservationIgnored private var connection: Connection?
+    @ObservationIgnored private var isStarted = false
+    @ObservationIgnored private var isAuthenticating = false
+    @ObservationIgnored private var lists: [String: [Pull]] = [:]
+    private var known: [PullID: Pull] = [:]
+    private var opened: [PullID] = []
+    private var addressed: Set<PullID> = []
+    // Since when each project is followed.
+    private var followed: [String: Date] = [:]
+    private var hidden: Set<String> = []
 
-    private var collectionKey: String { "library." + reader.scope }
-    private var positionKey: String { "positions." + reader.scope }
+    static let guest = "public"
 
-    init(service: (any Service)? = nil, disk: DiskStore = DiskStore(), defaults: UserDefaults = .standard) {
-        self.defaults = defaults
-        self.disk = disk
-        injected = service != nil
-        reader = Reading(service: service ?? GitHub(), disk: disk, scope: "public")
+    // Everything that is kept beside an account, by the name it is saved under.
+    private enum Key: String, CaseIterable {
+        // The only list of an earlier version. It is read once and stays where it is.
+        case library
+        case positions, pinned, visited, followed, ledger, filters, hidden, place
+
+        func of(_ scope: String) -> String { "\(rawValue).\(scope)" }
+    }
+
+    init(
+        keyring: any Keyring = Vault(), disk: DiskStore = DiskStore(), defaults: UserDefaults = .standard,
+        watchesNetwork: Bool = true, flow: DeviceFlow? = .registered, installation: URL? = DeviceFlow.installation,
+        connect: @escaping @Sendable (Login?, GitHub.Renewal?) -> any Service = {
+            GitHub(token: $0?.token, expires: $0?.expires, renewal: $1)
+        }
+    ) {
+        (self.keyring, self.disk, self.defaults) = (keyring, disk, defaults)
+        (self.watchesNetwork, self.flow, self.connect) = (watchesNetwork, flow, connect)
+        self.installation = installation
+        downloadsInbox = defaults.object(forKey: "downloadsInbox") as? Bool ?? true
+        reading = Reading(service: connect(nil, nil), disk: disk, scope: Self.guest)
+        ledger = Ledger(defaults, key: Key.ledger.of(Self.guest))
     }
 
     func start() {
-        guard !started else { return }
-        started = true
-        if injected {
-            restore()
-            return
+        guard !isStarted else { return }
+        isStarted = true
+        if watchesNetwork, connection == nil {
+            connection = Connection { [weak self] in self?.reach($0, isConstrained: $1) }
         }
-        status = Connection { [weak self] online in
-            guard let self else { return }
-            if !online {
-                self.offline = true
-            } else if self.offline {
-                self.offline = false
-                if self.ready {
-                    self.beginList()
-                    if let id = self.active { self.beginReview(id) }
-                }
-            }
-        }
+        trouble = nil
         boot = Task {
             do {
-                if let credentials = try await Login.read() {
-                    reader = Reading(service: GitHub(token: credentials.token), disk: disk, scope: credentials.scope)
-                    account = credentials.name
-                }
-                restore()
+                let login = try await Login.read(keyring)
+                restore(login)
             } catch {
                 // A locked Keychain must not silently send private project names as a guest.
-                started = false
-                listError = error.localizedDescription
+                isStarted = false
+                trouble = error.localizedDescription
             }
         }
     }
 
-    private func restore() {
-        ready = true
-        projects = (defaults.stringArray(forKey: collectionKey) ?? []).compactMap(Project.init)
-        selected = projects.first
-        if let pending {
-            self.pending = nil
-            navigate(pending)
+    // Nothing is asked of GitHub before it is known who is asking.
+    func ready() async -> Bool {
+        start()
+        await boot?.value
+        if !isStored, let login { keep(login) }
+        return isReady
+    }
+
+    private func restore(_ login: Login?) {
+        self.login = login
+        account = login.map(Account.init)
+        let scope = login?.scope ?? Self.guest
+        reading = Reading(service: service(for: login), disk: disk, scope: scope)
+        downloads.stop()
+        (lists, known, opened, addressed) = ([:], [:], [], [])
+        (isRejected, trouble) = (false, nil)
+
+        func projects(_ key: Key) -> [Project]? {
+            defaults.stringArray(forKey: key.of(scope))?.compactMap(Project.init)
+        }
+        visited = projects(.visited) ?? []
+        if let pinned = projects(.pinned) {
+            self.pinned = pinned
         } else {
-            beginList()
+            pinned = (projects(.library) ?? []).sorted { ($0.name.lowercased(), $0.id) < ($1.name.lowercased(), $1.id) }
+            if !pinned.isEmpty { save(pinned, .pinned) }
+        }
+        followed = defaults.dictionary(forKey: Key.followed.of(scope)) as? [String: Date] ?? [:]
+        follow(pinned + visited)
+        hidden = Set(defaults.stringArray(forKey: Key.hidden.of(scope)) ?? [])
+        let isFirst = defaults.object(forKey: Key.ledger.of(scope)) == nil
+        ledger = Ledger(defaults, key: Key.ledger.of(scope))
+        if isFirst { ledger.adopt(positions.mapValues(\.saved)) }
+        isReady = true
+        warming?.cancel()
+        warming = Task { await warm() }
+    }
+
+    // Lists that were read before are at hand when their project is opened.
+    private func warm() async {
+        let scope = reading.scope
+        let projects = pinned + visited
+        for project in projects {
+            let key = Reading.listKey(project)
+            guard let saved = await disk.load([Pull].self, key: key, scope: scope) else { continue }
+            guard !Task.isCancelled else { return }
+            if lists[key] == nil { lists[key] = saved }
+            meet(saved, areSaved: true)
+        }
+        let saved = await disk.load([Pull].self, key: Reading.openedKey, scope: scope)
+        var opened = saved ?? []
+        if saved == nil {
+            // An earlier version kept what was read with each project.
+            for project in projects { opened += await disk.recentReviews(project, scope: scope) }
+            func date(_ pull: Pull) -> Date { ledger[pull.id]?.opened ?? .distantPast }
+            opened.sort { date($0) > date($1) }
+        }
+        guard !Task.isCancelled else { return }
+        meet(opened, areSaved: true)
+        var seen = Set(self.opened)
+        self.opened += opened.map(\.id).filter { seen.insert($0).inserted }
+    }
+
+    // MARK: Connection
+
+    func reach(_ isOnline: Bool, isConstrained: Bool = false) {
+        self.isConstrained = isConstrained
+        if !isOnline || isConstrained { downloads.stop() }
+        if !isOnline {
+            offline = true
+        } else if offline {
+            offline = false
+            reconnections += 1
         }
     }
 
-    func open(_ input: String) throws {
-        let link = try ReviewLink(input)
-        guard ready else {
-            pending = link
-            start()
-            return
-        }
-        navigate(link)
-    }
-
-    private func navigate(_ link: ReviewLink) {
-        let project = projects.first { $0.id == link.project.id } ?? link.project
-        if selected != project || link.pull == nil || listJob == nil { select(project) }
-        if let requested = link.pull {
-            let id = PullID(project: project, number: requested.number)
-            beginReview(id, seed: pulls.first { $0.id == id })
-        }
-    }
-
-    func select(_ project: Project) {
-        closeReview()
-        projects.removeAll { $0.id == project.id }
-        projects.insert(project, at: 0)
-        defaults.set(projects.map(\.slug), forKey: collectionKey)
-        if selected != project { pulls = [] }
-        selected = project
-        beginList()
-    }
-
-    func remove(_ project: Project) {
-        projects.removeAll { $0.id == project.id }
-        defaults.set(projects.map(\.slug), forKey: collectionKey)
-        if selected?.id == project.id {
-            closeReview()
-            selected = projects.first
-            pulls = []
-            beginList()
-        }
-    }
-
-    func refreshList() async {
-        if !started { start() }
-        if !ready { await boot?.value }
-        guard ready else { return }
-        beginList()
-        await listJob?.value
-    }
-
-    func loadMore() {
-        guard canLoadMore && !isLoadingList else { return }
-        beginList(next: page + 1)
-    }
-
-    private func beginList(next: Int = 1) {
-        listJob?.cancel()
-        listStamp = UUID()
-        listError = nil
-        if next == 1 {
-            page = 1
-            canLoadMore = false
-        }
-        guard let selected else {
-            isLoadingList = false
-            return
-        }
-        isLoadingList = true
-        listJob = Task { [reader, listStamp] in
-            defer { if listStamp == self.listStamp { isLoadingList = false } }
-            let key = Reading.listKey(selected)
-            do {
-                async let request = reader.service.pulls(selected, page: next)
-                if next == 1 && pulls.isEmpty,
-                    let saved = await disk.load([Pull].self, key: key, scope: reader.scope),
-                    listStamp == self.listStamp
-                {
-                    pulls = saved
-                }
-                let values = try await request
-                try Task.checkCancellation()
-                guard listStamp == self.listStamp else { return }
-                offline = false
-                var seen = Set<PullID>()
-                pulls = ((next == 1 ? [] : pulls) + values).filter { seen.insert($0.id).inserted }
-                page = next
-                canLoadMore = values.count == 30
-                try await disk.save(pulls, key: key, scope: reader.scope)
-            } catch {
-                guard listStamp == self.listStamp, !Task.isCancelled else { return }
-                if error as? ReaderError == .offline {
-                    let readable = await disk.recentReviews(selected, scope: reader.scope)
-                    guard listStamp == self.listStamp, !Task.isCancelled else { return }
-                    var seen = Set<PullID>()
-                    pulls = (readable + pulls).filter { seen.insert($0.id).inserted }
-                    canLoadMore = false
-                }
-                listError = message(error, hasContent: !pulls.isEmpty)
-            }
-        }
-    }
-
-    func show(_ pull: Pull) {
-        if selected != pull.id.project { select(pull.id.project) }
-        beginReview(pull.id, seed: pull)
-    }
-
-    func closeReview() {
-        reviewJob?.cancel()
-        reviewStamp = UUID()
-        active = nil
-        preview = nil
-        review = nil
-        lastEdition = nil
-        focusPath = nil
-        focusLine = nil
-        isLoadingReview = false
-        reviewError = nil
-    }
-
-    func refreshReview() async {
-        guard let active else { return }
-        beginReview(active, force: true)
-        await reviewJob?.value
-    }
-
-    private func beginReview(_ id: PullID, seed: Pull? = nil, force: Bool = false) {
-        if active != id {
-            closeReview()
-            active = id
-            preview = seed
-        }
-        reviewJob?.cancel()
-        reviewStamp = UUID()
-        reviewError = nil
-        isLoadingReview = true
-        reviewJob = Task { [reviewStamp, reader] in
-            defer { if self.reviewStamp == reviewStamp { isLoadingReview = false } }
-            do {
-                async let first = reader.service.pull(id)
-                if review == nil, let edition = await reader.cached(id) {
-                    let result = try await reader.render(edition)
-                    guard reviewStamp == self.reviewStamp else { return }
-                    present(result, edition: edition)
-                }
-                let metadata = try await first
-                try Task.checkCancellation()
-                guard reviewStamp == self.reviewStamp else { return }
-                if review == nil { preview = metadata }
-                if !force, lastEdition?.matches(metadata) == true {
-                    offline = false
-                    return
-                }
-                let next = try await reader.fetch(id, previous: lastEdition, metadata: metadata) { [self] early in
-                    await self.displayEarly(early, stamp: reviewStamp)
-                }
-                try Task.checkCancellation()
-                let result = try await reader.render(next)
-                guard reviewStamp == self.reviewStamp else { return }
-                offline = false
-                present(result, edition: next)
-                try await disk.saveReview(next, scope: reader.scope)
-            } catch {
-                guard reviewStamp == self.reviewStamp, !Task.isCancelled else { return }
-                reviewError = message(error, hasContent: review != nil)
-            }
-        }
-    }
-
-    private func displayEarly(_ result: Review, stamp: UUID) {
-        guard reviewStamp == stamp, !Task.isCancelled else { return }
-        present(result, edition: nil)
-    }
-
-    private func present(_ result: Review, edition: Edition?) {
-        if review?.pull.revision != result.pull.revision {
-            let saved = positions[result.pull.id.id]
-            let matches = saved?.revision == result.pull.revision
-            focusPath = matches ? saved?.file : nil
-            focusLine = matches ? saved?.line : nil
-        }
-        preview = result.pull
-        lastEdition = edition
-        review = result
-    }
-
-    private func message(_ error: Error, hasContent: Bool) -> String? {
+    // Notes what a failure says about the connection and the token, and returns what there is to tell about it.
+    func explain(_ error: any Error, hasContent: Bool) -> String? {
         if error as? ReaderError == .offline {
             offline = true
             if hasContent { return nil }
         }
+        if error as? ReaderError == .rejected { isRejected = true }
         return error.localizedDescription
     }
 
-    func source(_ file: ChangedFile) async throws -> SourceFile {
-        guard let active, let current = review?.files.first(where: { $0.file.path.utf8.elementsEqual(file.path.utf8) }),
-            current.file.sha == file.sha
-        else { throw ReaderError.changed }
-        let revision = review?.pull.revision
-        let session = reader.scope
-        let result = try await reader.source(active.project, file: file)
-        guard active == self.active, revision == review?.pull.revision, reader.scope == session else {
-            throw CancellationError()
-        }
-        return result
+    func answered() { if offline { offline = false } }
+
+    // MARK: Projects
+
+    func isPinned(_ project: Project) -> Bool { pinned.contains(project) }
+
+    func pin(_ project: Project) {
+        guard !isPinned(project) else { return }
+        pinned.append(project)
+        save(pinned, .pinned)
+        follow([project])
     }
 
-    private struct Position: Codable {
+    func unpin(_ project: Project) {
+        guard isPinned(project) else { return }
+        pinned.removeAll { $0 == project }
+        save(pinned, .pinned)
+    }
+
+    func movePinned(from offsets: IndexSet, to destination: Int) {
+        let moved = offsets.map { pinned[$0] }
+        let place = destination - offsets.count { $0 < destination }
+        pinned = pinned.enumerated().filter { !offsets.contains($0.offset) }.map(\.element)
+        pinned.insert(contentsOf: moved, at: place)
+        save(pinned, .pinned)
+    }
+
+    func visit(_ project: Project) {
+        guard visited.first != project else { return }
+        visited.removeAll { $0 == project }
+        visited.insert(project, at: 0)
+        save(visited, .visited)
+        follow([project])
+    }
+
+    func forget(_ project: Project) {
+        visited.removeAll { $0 == project }
+        save(visited, .visited)
+    }
+
+    private func save(_ projects: [Project], _ key: Key) {
+        defaults.set(projects.map(\.slug), forKey: key.of(reading.scope))
+    }
+
+    // It starts when a project is first pinned or opened here. What was there before would all be unread otherwise.
+    private func follow(_ projects: [Project], from date: Date = .now) {
+        let new = projects.filter { followed[$0.id] == nil }
+        guard !new.isEmpty else { return }
+        followed.merge(new.map { ($0.id, date) }) { old, _ in old }
+        defaults.set(followed, forKey: Key.followed.of(reading.scope))
+    }
+
+    // Lists of projects do not say who may see them, so what is learned elsewhere is kept.
+    func isPrivate(_ project: Project) -> Bool { hidden.contains(project.id) }
+
+    func learn(_ repositories: [Repository]) {
+        var next = hidden
+        for repository in repositories {
+            if repository.isPrivate { next.insert(repository.id) } else { next.remove(repository.id) }
+        }
+        guard next != hidden else { return }
+        hidden = next
+        defaults.set(next.sorted(), forKey: Key.hidden.of(reading.scope))
+    }
+
+    func filter(of project: Project) -> PullFilter {
+        let saved = defaults.dictionary(forKey: Key.filters.of(reading.scope)) as? [String: String]
+        return saved?[project.id].flatMap(PullFilter.init) ?? .all
+    }
+
+    func setFilter(_ filter: PullFilter, of project: Project) {
+        let key = Key.filters.of(reading.scope)
+        var saved = defaults.dictionary(forKey: key) as? [String: String] ?? [:]
+        saved[project.id] = filter == .all ? nil : filter.rawValue
+        defaults.set(saved, forKey: key)
+    }
+
+    // MARK: Pull requests
+
+    // The last list of a project, so coming back to it takes no time.
+    func list(_ key: String) -> [Pull]? { lists[key] }
+
+    func keep(_ pulls: [Pull], as key: String, areSaved: Bool = false) {
+        lists[key] = pulls
+        meet(pulls, areSaved: areSaved)
+    }
+
+    // What any list told about a pull request, for the moment before it has loaded.
+    func pull(_ id: PullID) -> Pull? { known[id] }
+
+    // How a list shows one of its own. Each source leaves something out, and all lists are to say the same.
+    func current(_ pull: Pull) -> Pull { known[pull.id] ?? pull }
+
+    var knownPulls: [Pull] { Array(known.values) }
+
+    // What was saved is behind what GitHub said since then.
+    func meet(_ pulls: [Pull], areSaved: Bool = false) {
+        var next = known
+        for pull in pulls {
+            let old = next[pull.id]
+            next[pull.id] = areSaved ? old?.joined(with: pull) ?? pull : pull.joined(with: old)
+        }
+        if next != known { known = next }
+    }
+
+    func meet(_ feed: Feed, isSaved: Bool = false) {
+        meet(feed.pulls, areSaved: isSaved)
+        addressed = feed.addressed
+    }
+
+    // What was opened on this phone, the last one first.
+    var recentPulls: [Pull] { opened.compactMap { known[$0] } }
+
+    func noteOpened(_ pull: Pull) {
+        let before = recentPulls
+        meet([pull])
+        opened = [pull.id] + opened.filter { $0 != pull.id }.prefix(99)
+        guard recentPulls != before else { return }
+        Task { [session, warming] in
+            // A start inside a reader gets here before the earlier ones were read. Saving without them would lose them.
+            await warming?.value
+            guard session == self.session else { return }
+            try? await disk.save(recentPulls, key: Reading.openedKey, scope: reading.scope)
+        }
+    }
+
+    // One that was opened is read until it changes. Any other asks for attention when it is meant for the person, or
+    // when it changed since its project is followed.
+    func isUnread(_ pull: Pull) -> Bool {
+        if let isRead = ledger.isRead(pull) { return !isRead }
+        return addressed.contains(pull.id) || followed[pull.id.project.id].map { pull.updated > $0 } ?? false
+    }
+
+    // What was open, for the next start. The system forgets what it keeps for a scene when the app ends in front.
+    var place: Data? {
+        get { defaults.data(forKey: Key.place.of(reading.scope)) }
+        set { defaults.set(newValue, forKey: Key.place.of(reading.scope)) }
+    }
+
+    struct Position: Codable {
         let revision: String
         let file: String
         let line: Int?
@@ -307,83 +339,196 @@ final class Pocket {
     }
 
     private var positions: [String: Position] {
-        guard let data = defaults.data(forKey: positionKey) else { return [:] }
+        guard let data = defaults.data(forKey: Key.positions.of(reading.scope)) else { return [:] }
         return (try? JSONDecoder().decode([String: Position].self, from: data)) ?? [:]
     }
 
-    func remember(file: String, line: Int?) {
-        guard let pull = review?.pull else { return }
+    func position(in id: PullID) -> Position? { positions[id.id] }
+
+    func remember(_ pull: Pull, file: String, line: Int?) {
         var saved = positions
         saved[pull.id.id] = Position(revision: pull.revision, file: file, line: line, saved: Date())
         if saved.count > 100, let oldest = saved.min(by: { $0.value.saved < $1.value.saved }) {
             saved.removeValue(forKey: oldest.key)
         }
-        defaults.set(try? JSONEncoder().encode(saved), forKey: positionKey)
+        defaults.set(try? JSONEncoder().encode(saved), forKey: Key.positions.of(reading.scope))
     }
 
-    func saveToken(_ token: String) async throws {
-        let value = token.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !value.isEmpty else { throw ReaderError.message("Enter a GitHub token.") }
-        try await switchAccount(value)
+    // MARK: Saved content
+
+    func savedBytes() async -> Int { await disk.usage(scope: reading.scope) }
+
+    // What is read and done, the projects and the reading positions stay.
+    func clearSaved() async throws {
+        downloads.stop()
+        // Nothing that is still being read or saved brings it back.
+        warming?.cancel()
+        (lists, opened) = ([:], [])
+        try await disk.clear(scope: reading.scope)
     }
 
-    func signOut() async throws { try await switchAccount(nil) }
+    // MARK: Account
 
-    private func switchAccount(_ token: String?) async throws {
-        guard !authenticating else { throw ReaderError.message("Account change already in progress.") }
-        authenticating = true
-        defer { authenticating = false }
-        await boot?.value
-        let api = GitHub(token: token)
-        let login: Login?
-        if let token {
-            login = Login(name: try await api.viewer(), token: token, scope: UUID().uuidString)
-        } else {
-            login = nil
+    // Whatever else was copied is not sent anywhere.
+    func signIn(token: String, replacing isWanted: (Profile) async -> Bool = { _ in true }) async throws {
+        let token = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard token.wholeMatch(of: /[A-Za-z0-9_.\-]{4,}/) != nil else {
+            throw ReaderError.message("This isn’t a GitHub token. Copy the token again and paste it here.")
         }
+        try await signIn(Login(name: "", token: token, scope: ""), isWanted)
+    }
+
+    func signIn(
+        _ grant: DeviceFlow.Grant, replacing isWanted: (Profile) async -> Bool = { _ in true }
+    ) async throws {
+        var draft = Login(name: "", token: "", scope: "")
+        draft.take(grant)
+        try await signIn(draft, isWanted)
+    }
+
+    // Someone else takes the place of everything that is saved, which is only done when it is wanted.
+    private func signIn(_ draft: Login, _ isWanted: (Profile) async -> Bool) async throws {
+        try await change {
+            let profile = try await connect(draft, nil).profile()
+            // The same person keeps what is saved, whichever token they come with.
+            let isSame = login?.name.lowercased() == profile.login.lowercased()
+            if login != nil, !isSame { guard await isWanted(profile) else { throw CancellationError() } }
+            return Login(
+                name: profile.login, token: draft.token,
+                scope: isSame ? login?.scope ?? UUID().uuidString : UUID().uuidString, fullName: profile.name,
+                avatar: profile.avatar, expires: draft.expires ?? profile.expires, refresh: draft.refresh,
+                refreshExpires: draft.refreshExpires)
+        }
+    }
+
+    func signOut() async throws { try await change { nil } }
+
+    // Where the person chooses the repositories that this sign-in reads. A token was told when it was made.
+    var choicePage: URL? { account?.isInstalled == true ? installation : nil }
+
+    func noteChoice() { choices += 1 }
+
+    // An account of an earlier version has no picture, and how long its token lasts is not known.
+    func completeAccount() async {
+        guard await ready(), let old = login, old.avatar == nil,
+            let profile = try? await reading.service.profile(), var next = login, next == old, !isAuthenticating,
+            profile.login.lowercased() == old.name.lowercased()
+        else { return }
+        (next.fullName, next.avatar, next.expires) = (profile.name, profile.avatar, old.expires ?? profile.expires)
+        if next != old { keep(next) }
+    }
+
+    private func keep(_ next: Login) {
+        login = next
+        account = Account(next)
+        isStored = (try? Login.write(next, to: keyring)) != nil
+    }
+
+    private func service(for login: Login?) -> any Service {
+        guard let login, login.refresh != nil else { return connect(login, nil) }
+        return connect(login) { [weak self] used in
+            guard let self else { throw CancellationError() }
+            return try await renew(used, of: login.scope)
+        }
+    }
+
+    // What a new token is exchanged for works once, so whoever finds the old one used up shares one exchange. It goes on
+    // when nobody waits for it any more, as GitHub may have taken its price already.
+    private func renew(_ used: String, of scope: String) async throws -> String {
+        guard let login, login.scope == scope else { throw CancellationError() }
+        guard login.token == used else { return login.token }
+        if let exchange, exchange.scope == scope { return try await exchange.task.value }
+        guard let flow, let refresh = login.refresh else { throw ReaderError.rejected }
+        let task = Task {
+            defer { if exchange?.scope == scope { exchange = nil } }
+            let grant = try await flow.renewed(refresh)
+            guard var next = self.login, next.scope == scope else { throw CancellationError() }
+            // The same person signed in anew in the meantime.
+            guard next.token == used else { return next.token }
+            next.take(grant)
+            keep(next)
+            reading = Reading(service: service(for: next), disk: disk, scope: scope)
+            isRejected = false
+            return next.token
+        }
+        exchange = (scope, task)
+        return try await task.value
+    }
+
+    private func change(_ make: () async throws -> Login?) async throws {
+        guard !isAuthenticating else { throw ReaderError.message("Account change already in progress.") }
+        isAuthenticating = true
+        defer { isAuthenticating = false }
+        // What the Keychain holds is only replaced once it was read.
+        guard await ready() else { throw ReaderError.message(trouble ?? "Unlock this iPhone and try again.") }
+        let next = try await make()
         try Task.checkCancellation()
-        try await Login.persist(login)
-        let old = reader.scope
-        closeReview()
-        listJob?.cancel()
-        listStamp = UUID()
-        listJob = nil
-        pulls = []
-        if old != "public" {
-            defaults.removeObject(forKey: collectionKey)
-            defaults.removeObject(forKey: positionKey)
+        // Without a wait before the new account is in place, or an exchange could put the old one back.
+        try Login.write(next, to: keyring)
+        isStored = true
+        let old = reading.scope
+        if let next, next.scope == old {
+            login = next
+            account = Account(next)
+            reading = Reading(service: service(for: next), disk: disk, scope: old)
+            isRejected = false
+            renewals += 1
+            return
         }
-        account = login?.name
-        reader = Reading(service: api, disk: disk, scope: login?.scope ?? "public")
-        started = true
-        restore()
-        if old != "public" { try await disk.retire(scope: old) }
+        // What a guest gathered comes along. What belongs to an account stays with it.
+        if old == Self.guest, let next {
+            for key in Key.allCases where key != .library {
+                if let value = defaults.object(forKey: key.of(old)) {
+                    defaults.set(value, forKey: key.of(next.scope))
+                }
+            }
+            try? await disk.copy(from: old, to: next.scope)
+        }
+        session = UUID()
+        restore(next)
+        guard old != Self.guest else { return }
+        for key in Key.allCases { defaults.removeObject(forKey: key.of(old)) }
+        try await disk.retire(scope: old)
     }
 }
 
-private struct Login: Codable, Sendable {
-    let name: String
-    let token: String
-    let scope: String
+extension Pull {
+    // How much of a pull request its source told. A search leaves out the branches, and a plain list the lines.
+    private var detail: Int { head.isEmpty ? 0 : additions == nil ? 1 : 2 }
 
-    static func read() async throws -> Self? {
-        guard let raw = try Vault().read() else { return nil }
-        return try JSONDecoder().decode(Self.self, from: Data(raw.utf8))
-    }
-
-    static func persist(_ credentials: Self?) async throws {
-        let value = try credentials.map { String(decoding: try JSONEncoder().encode($0), as: UTF8.self) }
-        try Vault().write(value)
+    // Every source leaves something out that another one told.
+    fileprivate func joined(with known: Pull?) -> Pull {
+        guard let known else { return self }
+        guard updated != known.updated else {
+            var pull = detail < known.detail ? known : self
+            pull.checks = checks ?? known.checks
+            pull.decision = decision ?? known.decision
+            pull.commentCount = commentCount ?? known.commentCount
+            return pull
+        }
+        // What was said may have changed it, so that number is only kept with what it was counted for.
+        var (pull, old) = updated > known.updated ? (self, known) : (known, self)
+        if pull.head == old.head {
+            pull.checks = pull.checks ?? old.checks
+            pull.decision = pull.decision ?? old.decision
+        }
+        if pull.revision == old.revision, pull.additions == nil {
+            (pull.additions, pull.deletions, pull.fileCount) = (old.additions, old.deletions, old.fileCount)
+        }
+        return pull
     }
 }
 
 private final class Connection {
     private let monitor = NWPathMonitor()
-    init(_ update: @escaping @MainActor @Sendable (Bool) -> Void) {
+
+    init(_ update: @escaping @MainActor @Sendable (Bool, Bool) -> Void) {
         monitor.pathUpdateHandler = { path in
-            Task { @MainActor in update(path.status == .satisfied) }
+            let (isOnline, isConstrained) = (path.status == .satisfied, path.isConstrained)
+            Task { @MainActor in update(isOnline, isConstrained) }
         }
         monitor.start(queue: DispatchQueue(label: "bettergit.connection"))
     }
+
     deinit { monitor.cancel() }
 }

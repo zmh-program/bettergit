@@ -8,6 +8,8 @@ final class ReviewImages {
     private let media = ReviewMedia()
     private let images = NSCache<NSURL, UIImage>()
     private var requests: [URL: Task<UIImage?, Never>] = [:]
+    // Goes up when everything is cleared, so nothing that was on its way comes back.
+    private var edition = 0
     private lazy var svg = SVGRenderer()
 
     private init() {
@@ -35,13 +37,29 @@ final class ReviewImages {
             }
         }
         requests[url] = request
+        let asked = edition
         let image = await request.value
+        guard asked == edition else { return nil }
         requests[url] = nil
         if let image {
             let cost = (image.cgImage?.bytesPerRow ?? 0) * (image.cgImage?.height ?? 0)
             images.setObject(image, forKey: url as NSURL, cost: cost)
         }
         return image
+    }
+
+    #if DEBUG
+        func seed(_ image: UIImage, for url: URL) { images.setObject(image, forKey: url as NSURL) }
+    #endif
+
+    var bytes: Int { media.bytes }
+
+    func clear() {
+        edition += 1
+        for request in requests.values { request.cancel() }
+        requests = [:]
+        images.removeAllObjects()
+        media.clear()
     }
 }
 

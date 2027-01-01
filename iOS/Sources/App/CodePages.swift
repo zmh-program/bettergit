@@ -1,7 +1,26 @@
 import UIKit
 
+// Hides what scrolls under a bar. The system only blurs it there, and large code can still be read.
+final class Cover: UIView {
+    init() {
+        super.init(frame: .zero)
+        backgroundColor = Theme.surface
+        isUserInteractionEnabled = false
+        // Rows that come later are put on top of the others.
+        layer.zPosition = 1
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    // Inside of what scrolls it has to follow the edge.
+    func follow(_ page: UIScrollView) {
+        frame = CGRect(x: 0, y: page.contentOffset.y, width: page.bounds.width, height: page.safeAreaInsets.top)
+    }
+}
+
 // A page of code that follows its width and the size of the text.
 class CodeController: UITableViewController {
+    private let cover = Cover()
     private(set) var setting = Setting(size: 12, width: 0, digits: 1)
     private var pinch: CGFloat = 0
 
@@ -19,6 +38,8 @@ class CodeController: UITableViewController {
         tableView.backgroundColor = Theme.surface
         tableView.separatorStyle = .none
         tableView.estimatedRowHeight = 0
+        tableView.topEdgeEffect.isHidden = true
+        tableView.addSubview(cover)
         tableView.register(InkCell.self, forCellReuseIdentifier: "ink")
         tableView.addGestureRecognizer(UIPinchGestureRecognizer(target: self, action: #selector(pinched)))
         registerForTraitChanges([UITraitPreferredContentSizeCategory.self]) { (controller: Self, _) in
@@ -28,8 +49,11 @@ class CodeController: UITableViewController {
 
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
+        cover.follow(tableView)
         if width != setting.width { update() }
     }
+
+    override func scrollViewDidScroll(_ scrollView: UIScrollView) { cover.follow(scrollView) }
 
     private var width: CGFloat { view.bounds.width - view.safeAreaInsets.left - view.safeAreaInsets.right }
 
@@ -66,10 +90,10 @@ private final class LineController: CodeController {
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        navigationItem.leftBarButtonItem = UIBarButtonItem(
-            title: "Copy", primaryAction: UIAction { [ink] _ in UIPasteboard.general.string = ink.source })
+        navigationItem.leftBarButtonItem = closeButton
         navigationItem.rightBarButtonItem = UIBarButtonItem(
-            systemItem: .done, primaryAction: UIAction { [weak self] _ in self?.dismiss(animated: true) })
+            title: "Copy", image: UIImage(systemName: "doc.on.doc"),
+            primaryAction: UIAction { [ink] _ in UIPasteboard.general.string = ink.source })
     }
 
     override func lay() {
@@ -124,8 +148,9 @@ private final class LineController: CodeController {
 }
 
 // A passage as plain text, for copying a part of it.
-private final class SelectionController: UIViewController {
+private final class SelectionController: UIViewController, UITextViewDelegate {
     private let text: String
+    private let cover = Cover()
 
     init(_ text: String) {
         self.text = text
@@ -140,16 +165,20 @@ private final class SelectionController: UIViewController {
         page.font = .monospacedSystemFont(ofSize: CodeSize.current, weight: .regular)
         page.textColor = Theme.text
         page.backgroundColor = Theme.surface
+        page.topEdgeEffect.isHidden = true
         page.textContainerInset = UIEdgeInsets(top: 12, left: 12, bottom: 24, right: 12)
         page.text = text
+        page.addSubview(cover)
+        page.delegate = self
         view = page
     }
+
+    func scrollViewDidScroll(_ scrollView: UIScrollView) { cover.follow(scrollView) }
 
     override func viewDidLoad() {
         super.viewDidLoad()
         title = "Select Text"
-        navigationItem.rightBarButtonItem = UIBarButtonItem(
-            systemItem: .done, primaryAction: UIAction { [weak self] _ in self?.dismiss(animated: true) })
+        navigationItem.leftBarButtonItem = closeButton
     }
 }
 
@@ -195,6 +224,10 @@ extension UIViewController {
                 })
         }
         return actions
+    }
+
+    fileprivate var closeButton: UIBarButtonItem {
+        UIBarButtonItem(systemItem: .close, primaryAction: UIAction { [weak self] _ in self?.dismiss(animated: true) })
     }
 
     func read(_ ink: Ink) { show(LineController(ink), at: .large) }

@@ -34,6 +34,11 @@ struct ReviewMedia: Sendable {
         self.offline = offline
     }
 
+    // The database takes some room by itself, also when there is nothing in it.
+    var bytes: Int { max(saved.currentDiskUsage - 128 * 1_024, 0) }
+
+    func clear() { saved.removeAllCachedResponses() }
+
     struct Decoded<Image: Sendable>: Sendable {
         let image: Image
         var renderedPNG: Data?
@@ -57,7 +62,7 @@ struct ReviewMedia: Sendable {
         guard !offline, !Task.isCancelled,
             let (data, response) = try? await download(url),
             (response as? HTTPURLResponse)?.statusCode == 200,
-            let decoded = await decode(data, false)
+            let decoded = await decode(data, false), !Task.isCancelled
         else { return nil }
 
         // Cache only decodable images, under the original URL even after a CDN redirect.

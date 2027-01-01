@@ -39,8 +39,8 @@ struct TimeLabel: View {
     var body: some View {
         TimelineView(.everyMinute) { _ in
             let moment = Moment(date, now: .now)
-            Text(moment.text).fontWeight(.bold).foregroundStyle(Color.ink).lineLimit(1).fixedSize()
-                .accessibilityLabel(moment.spoken)
+            Text(moment.text).fontWeight(.regular).foregroundStyle(Color.secondary).monospacedDigit()
+                .whole().accessibilityLabel(moment.spoken)
         }
     }
 }

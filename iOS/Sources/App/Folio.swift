@@ -332,6 +332,7 @@ struct Folio: Sendable {
     let pull: Pull
     let leaves: [Leaf]
     let talks: [Talk]
+    let verdicts: [ReviewComment]
     let warnings: [String]
     let digits: Int
     // Tells whether another review reads the same.
@@ -352,7 +353,12 @@ struct Folio: Sendable {
     private init(_ review: Review, _ leaves: [Leaf]) {
         pull = review.pull
         warnings = review.warnings
-        talks = Talk.threads(review.discussion.filter { !$0.body.allSatisfy(\.isWhitespace) })
+        let said = review.discussion.filter { $0.hasText || $0.verdict != nil }
+        talks = Talk.threads(said)
+        // What each reviewer came to last. A review that was dismissed no longer counts.
+        let reviews = said.filter { $0.verdict != nil }.sorted { $0.date < $1.date }
+        verdicts = Dictionary(reviews.map { ($0.author, $0) }) { $1 }.values
+            .filter { $0.verdict != .dismissed }.sorted { $0.date < $1.date }
         digits = leaves.map(\.digits).max() ?? 1
         let hasCode = leaves.contains { $0.part == .code }
         self.leaves = leaves.enumerated()

@@ -32,6 +32,8 @@ enum Theme {
     static let removedMark = UIColor(light: 0xF8CACA, dark: 0x6B2F34)
 
     static let attention = UIColor(light: 0x2F6FDE, dark: 0x7FACFF)
+    // Behind white text, which the accent of the dark is too light for.
+    static let filled = UIColor(light: 0x2F6FDE, dark: 0x2F6FDE)
     // Where people talk, so a thread never reads as code.
     static let talk = UIColor(light: 0xF3F7FE, dark: 0x181D28)
     static let merged = UIColor(light: 0x7A4BD0, dark: 0xB39AF2)
@@ -78,6 +80,7 @@ extension Color {
     static let added = Color(uiColor: Theme.added)
     static let removed = Color(uiColor: Theme.removed)
     static let attention = Color(uiColor: Theme.attention)
+    static let filled = Color(uiColor: Theme.filled)
     static let warning = Color(uiColor: Theme.warning)
 }
 

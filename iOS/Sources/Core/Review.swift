@@ -4,6 +4,7 @@ struct Project: Codable, Hashable, Sendable, Identifiable {
     let slug: String
     var id: String { slug.lowercased() }
     var name: String { String(slug.split(separator: "/").last ?? "") }
+    var owner: String { String(slug.prefix { $0 != "/" }) }
     var url: URL { URL(string: "https://github.com/\(slug)")! }
 
     static func == (lhs: Self, rhs: Self) -> Bool { lhs.id == rhs.id }
@@ -33,6 +34,15 @@ struct PullID: Codable, Hashable, Sendable, Identifiable {
 
 enum PullState: String, Codable, Sendable { case draft, open, merged, closed }
 
+// What the checks of the newest commit say together.
+enum Checks: String, Codable, Sendable { case passing, failing, pending }
+
+// Where the reviewers stand together.
+enum Decision: String, Codable, Sendable { case approved, changesRequested, reviewRequired }
+
+// What a single review came to. One that only comments has none.
+enum Verdict: String, Codable, Sendable { case approved, changesRequested, dismissed }
+
 struct Pull: Codable, Hashable, Sendable, Identifiable {
     let id: PullID
     let title: String
@@ -45,11 +55,43 @@ struct Pull: Codable, Hashable, Sendable, Identifiable {
     let head: String
     let baseBranch: String
     let headBranch: String
-    let additions: Int?
-    let deletions: Int?
-    let fileCount: Int?
-    let commentCount: Int?
+    var additions: Int?
+    var deletions: Int?
+    var fileCount: Int?
+    // Everything with text that was said: in the conversation, on the lines and with a review. Not every answer of
+    // GitHub counts all of it, and a part of it would pass for the whole, so it is only set from one that does.
+    var commentCount: Int?
+    // Only the lists of a signed-in account carry these.
+    var checks: Checks?
+    var decision: Decision?
     var revision: String { "\(base)...\(head)" }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, title, body, author, avatar, state, updated, base, head, baseBranch, headBranch
+        case additions, deletions, fileCount, checks, decision
+        // An earlier version saved a number without the reviews as commentCount.
+        case commentCount = "commentTotal"
+    }
+}
+
+enum PullFilter: String, CaseIterable, Codable, Sendable {
+    case all, open, merged, closed
+
+    func includes(_ state: PullState) -> Bool {
+        switch self {
+        case .all: true
+        case .open: state == .open || state == .draft
+        case .merged: state == .merged
+        case .closed: state == .closed
+        }
+    }
+}
+
+struct Repository: Codable, Hashable, Sendable, Identifiable {
+    let project: Project
+    var isPrivate = false
+    var summary: String?
+    var id: String { project.id }
 }
 
 enum FileStatus: String, Codable, Sendable { case added, removed, modified, renamed, copied, changed, unchanged }
@@ -87,6 +129,14 @@ struct ReviewComment: Codable, Hashable, Sendable, Identifiable {
     let replyTo: String?
     let outdated: Bool
     let url: URL?
+    var verdict: Verdict?
+
+    var hasText: Bool { !body.allSatisfy(\.isWhitespace) }
+}
+
+extension Sequence<ReviewComment> {
+    // What counts as a comment, in the lists and on the page.
+    var total: Int { count(where: \.hasText) }
 }
 
 struct AnnotatedFile: Sendable, Identifiable {
@@ -115,6 +165,8 @@ enum ReaderError: Error, LocalizedError, Equatable {
     case offline
     case cancelled
     case changed
+    // GitHub does not accept the token any more.
+    case rejected
 
     var errorDescription: String? {
         switch self {
@@ -122,6 +174,7 @@ enum ReaderError: Error, LocalizedError, Equatable {
         case .offline: "Offline"
         case .cancelled: "Cancelled"
         case .changed: "This pull request changed while loading. Refresh to read the latest revision."
+        case .rejected: "GitHub no longer accepts this token. Create a new one to continue."
         }
     }
 }

@@ -7,6 +7,13 @@ struct Edition: Codable, Sendable {
 
     var fetchedAt = Date()
 
+    // What the lists show of it. How much was said is known once all of it is there.
+    var listed: Pull {
+        var pull = pull
+        pull.commentCount = comments.warnings.isEmpty ? comments.items.total : nil
+        return pull
+    }
+
     func matches(_ metadata: Pull, now: Date = .now) -> Bool {
         let age = now.timeIntervalSince(fetchedAt)
         return (0..<60).contains(age) && metadata == pull && comments.warnings.isEmpty
@@ -27,7 +34,12 @@ struct Reading: Sendable {
     let disk: DiskStore
     let scope: String
 
-    static func listKey(_ project: Project) -> String { "pulls/\(project.id)" }
+    static func listKey(_ project: Project, _ filter: PullFilter = .all) -> String {
+        filter == .all ? "pulls/\(project.id)" : "pulls/\(project.id)/\(filter.rawValue)"
+    }
+    static let openedKey = "opened"
+    static let inboxKey = "inbox"
+    static let repositoriesKey = "repositories"
     static func reviewKey(_ id: PullID) -> String { "review/\(id.id)" }
     static func blobKey(_ project: Project, _ sha: String) -> String { "blob/\(project.id)/\(sha)" }
 
@@ -159,7 +171,7 @@ extension DiskStore {
         let key = recentKey(id.project)
         let entries = load([Pull].self, key: key, scope: scope) ?? []
         let others = entries.lazy.filter { $0.id != id }.prefix(99)
-        try save([edition.pull] + others, key: key, scope: scope)
+        try save([edition.listed] + others, key: key, scope: scope)
     }
 
     func recentReviews(_ project: Project, scope: String) -> [Pull] {

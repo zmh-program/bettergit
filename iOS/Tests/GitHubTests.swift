@@ -29,7 +29,8 @@ import Testing
         let pull = try await client().pull(id)
         #expect(pull.id == id)
         #expect(pull.revision == "base...head")
-        #expect(pull.commentCount == 6)
+        // It answers how much was said, but leaves out the reviews.
+        #expect(pull.commentCount == nil)
         #expect(pull.fileCount == 2)
         #expect(pull.author == "sam")
         #expect(pull.avatar?.host == "avatars.githubusercontent.com")
@@ -107,9 +108,7 @@ import Testing
         await #expect(throws: ReaderError.message("GitHub returned an unreadable response.")) {
             try await api.pull(PullID(project: project, number: 11))
         }
-        await #expect(throws: ReaderError.message("GitHub rejected this token. Check it in Settings.")) {
-            _ = try await client("revoked").viewer()
-        }
+        await #expect(throws: ReaderError.rejected) { _ = try await client("revoked").viewer() }
     }
 
     @Test func clippingAndRevisionChanges() async throws {

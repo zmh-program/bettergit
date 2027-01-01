@@ -51,13 +51,9 @@ enum Mark {
             path.line((5.4, 8), (10.6, 8))
             if status == .added { path.line((8, 5.4), (8, 10.6)) }
         case .modified, .changed, .unchanged:
-            path.move(to: CGPoint(x: 2.15, y: 13.85))
-            path.addLine(to: CGPoint(x: 2.9, y: 10.05))
-            path.addLine(to: CGPoint(x: 10.5, y: 2.45))
-            path.addQuadCurve(to: CGPoint(x: 13.55, y: 5.5), control: CGPoint(x: 14.7, y: 1.3))
-            path.addLine(to: CGPoint(x: 5.95, y: 13.1))
-            path.closeSubpath()
-            path.line((9.05, 3.9), (12.1, 6.95))
+            plate(CGRect(x: 2, y: 2, width: 12, height: 12), 3.5)
+            // Its stroke fills it.
+            path.addEllipse(in: CGRect(x: 7.25, y: 7.25, width: 1.5, height: 1.5))
         case .renamed:
             path.line((2, 8), (14, 8))
             path.line((9.5, 3.5), (14, 8), (9.5, 12.5))

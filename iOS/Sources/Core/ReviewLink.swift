@@ -4,6 +4,8 @@ struct ReviewLink: Sendable {
     let project: Project
     let pull: PullID?
 
+    init(project: Project) { (self.project, pull) = (project, nil) }
+
     init(_ input: String) throws {
         let invalid = ReaderError.message("Enter owner/repository, owner/repository#123 or a GitHub link.")
         let value = input.trimmingCharacters(in: .whitespacesAndNewlines)

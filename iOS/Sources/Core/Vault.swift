@@ -1,11 +1,18 @@
 import Foundation
 import Security
 
-struct Vault: Sendable {
+protocol Keyring: Sendable {
+    func read() throws -> String?
+    func write(_ value: String?) throws
+}
+
+struct Vault: Keyring {
     private struct Failure: LocalizedError {
         let status: OSStatus
         var errorDescription: String? {
-            "Keychain could not access the GitHub token (\(status))."
+            status == errSecInteractionNotAllowed
+                ? "Unlock this iPhone and try again."
+                : "The Keychain reported error \(status). Restart this iPhone and try again."
         }
     }
 

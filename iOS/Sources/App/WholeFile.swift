@@ -4,8 +4,7 @@ import UIKit
 // A file from its first line to its last, with what the change added to it.
 struct WholeFile: View {
     let whole: ReaderModel.Whole
-    @Environment(Pocket.self) private var pocket
-    @Environment(\.dismiss) private var dismiss
+    let review: ReviewModel
     @State private var inks: [Ink]?
     @State private var trouble: String?
     @State private var attempt = 0
@@ -15,12 +14,14 @@ struct WholeFile: View {
             Group {
                 if let inks {
                     if inks.isEmpty {
-                        Message(title: "This file is empty")
+                        Message(title: "This File Is Empty", symbol: "doc")
                     } else {
                         InkPage(inks: inks, line: whole.line).ignoresSafeArea()
                     }
                 } else if let trouble {
-                    Message(title: "Couldn’t load the file", detail: trouble, action: ("Try Again", { attempt += 1 }))
+                    Message(
+                        title: "Couldn’t Load the File", symbol: "exclamationmark.triangle", detail: trouble,
+                        action: ("Try Again", { attempt += 1 }))
                 } else {
                     CodeBones().frame(maxHeight: .infinity, alignment: .top)
                 }
@@ -29,11 +30,7 @@ struct WholeFile: View {
             .background(Color.surface)
             .navigationTitle(whole.file.path.split(separator: "/").last.map(String.init) ?? "")
             .navigationBarTitleDisplayMode(.inline)
-            .toolbarBackground(Color.surface, for: .navigationBar)
-            .toolbarBackground(.visible, for: .navigationBar)
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) { Button("Done") { dismiss() } }
-            }
+            .toolbar { CloseButton() }
         }
         .task(id: attempt) { await load() }
     }
@@ -41,7 +38,7 @@ struct WholeFile: View {
     private func load() async {
         trouble = nil
         do {
-            let source = try await pocket.source(whole.file)
+            let source = try await review.source(whole.file)
             let (added, path) = (whole.added, whole.file.path)
             let inks = await Task.detached {
                 var inker = Inker(path: path, unit: Ink.unit(of: source.lines))
