@@ -15,6 +15,7 @@ extension Canvas {
         guard let index = blocks.firstIndex(where: { $0.id == id }) else { return }
         let block = blocks[index]
         clearReviewLocation()
+        endSelectionDrag()
         block.foldAnnotation(segment, folded: false)
         block.isHeld = true
         block.isCollapsed = false

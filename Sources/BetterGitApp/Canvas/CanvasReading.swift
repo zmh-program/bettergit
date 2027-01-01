@@ -296,6 +296,7 @@ extension Canvas {
 
     // Goes to the next place of a kind, and from the last one back to the first.
     func showNext(_ kind: ReadingGroup.Kind) {
+        endSelectionDrag()
         guard !blocks.isEmpty else { return }
         let start = block(at: destination)
         for step in 0...blocks.count {

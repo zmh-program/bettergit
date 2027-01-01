@@ -22,7 +22,7 @@ struct ReaderPane: View {
                     quiet: browser.preferences.excluded,
                     notes: book.map { browser.library.insights.notes(in: $0, language: browser.preferences.language) }
                         ?? [:],
-                    width: width
+                    width: width, isShown: isReading
                 )
                 .opacity(isReading ? 1 : 0)
                 .accessibilityHidden(!isReading)

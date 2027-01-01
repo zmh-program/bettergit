@@ -61,10 +61,15 @@ extension Canvas {
         clearReviewLocation()
         endSelectionDrag()
         clearRenderedSelection()
-        if isGliding { scroll(toY: visible.minY) }
+        let isCatch = catchGlide()
         window?.makeFirstResponder(self)
         let point = convert(event.locationInWindow, from: nil)
-        switch hit(point) {
+        let target = hit(point)
+        // Code that is caught on its way takes the caret where it stops. It opens and folds nothing.
+        if isCatch {
+            guard case .text = target else { return }
+        }
+        switch target {
         case .band(let band): toggle(part: band)
         case .gap(let block, let range):
             reveal(range, in: block, all: event.modifierFlags.contains(.option))
@@ -115,7 +120,12 @@ extension Canvas {
         if selectionDrag != nil, window != nil { selectionTicker.start() }
     }
 
+    // The pointer can be let go further on than it was last seen moving.
     override func mouseUp(with event: NSEvent) {
+        if selectionDrag != nil {
+            selectionDrag?.scroll.point = event.locationInWindow
+            updateSelectionHead()
+        }
         endSelectionDrag()
     }
 
@@ -125,7 +135,22 @@ extension Canvas {
 
     override func viewWillMove(toWindow newWindow: NSWindow?) {
         endSelectionDrag()
+        pressMonitor.map(NSEvent.removeMonitor)
+        pressMonitor = nil
         super.viewWillMove(toWindow: newWindow)
+    }
+
+    // A selection belongs to one side of a split diff, and to both where the sides are one. It keeps its lines when
+    // the sides part or join: together they are all that lies between its ends, apart what the side of its last line
+    // holds of that.
+    func carrySelection() {
+        guard let chosen = selection else { return }
+        var side: Side?
+        if metrics.style.isSplit {
+            let line = blocks.first { $0.id == chosen.block }?.diff?.lines[safe: chosen.head.lowerBound.line]
+            side = line?.kind == .removed ? .left : .right
+        }
+        selection = Selection(block: chosen.block, side: side, anchor: chosen.anchor, head: chosen.head)
     }
 
     @objc func endSelectionDrag() {
@@ -338,6 +363,7 @@ extension Canvas {
 
     // Marks the file under the eye and brings up the one after it, so pressing again goes on through the files.
     func toggleViewed() {
+        endSelectionDrag()
         guard !blocks.isEmpty, let viewed else { return }
         let top = block(at: max(visible.minY + 1, tops[0]))
         guard let index = blocks.indices[top...].first(where: { blocks[$0].isFile }), blocks[index].mark != nil
@@ -350,13 +376,14 @@ extension Canvas {
 
     override func menu(for event: NSEvent) -> NSMenu? {
         let point = convert(event.locationInWindow, from: nil)
-        guard !blocks.isEmpty, point.y >= tops[0] else { return nil }
+        guard !catchGlide(), !blocks.isEmpty, point.y >= tops[0] else { return nil }
         let block = blocks[block(at: point.y)]
         guard block.isFile, let page = book?.page(owning: block) else { return nil }
         let menu = NSMenu()
         if case .digest(_, let digest, _) = hit(point) { append(digest, in: block, to: menu) }
         if case .fact(_, let fact) = hit(point) { append(fact, in: block, to: menu) }
-        if selection.map({ !$0.span.isEmpty }) == true {
+        // What is selected in another file is not what this menu is about.
+        if let selection, !selection.span.isEmpty, selection.block == block.id {
             menu.addItem(withTitle: "Copy", action: #selector(copy(_:)), keyEquivalent: "")
             menu.addItem(withTitle: "Copy with Location", action: #selector(copyQuote(_:)), keyEquivalent: "")
             menu.addItem(withTitle: "Copy Location", action: #selector(copyLocation(_:)), keyEquivalent: "")
@@ -466,12 +493,17 @@ extension Canvas {
         NSPasteboard.general.setString(text(selection, diff, block.path), forType: .string)
     }
 
+    // All of the file that holds the selection, while any of that file is in sight. Once the reader has gone on, all
+    // of the file that is read now.
     override func selectAll(_ sender: Any?) {
         endSelectionDrag()
-        guard let block = blocks.first(where: { $0.id == selection?.block ?? book?.current }), let diff = block.diff,
+        let held = blocks.firstIndex { $0.id == selection?.block }.flatMap { index in
+            tops[index + 1] > visible.minY + Metrics.header && tops[index] < visible.maxY ? blocks[index] : nil
+        }
+        guard let block = held ?? blocks.first(where: { $0.id == book?.current }), let diff = block.diff,
             let last = diff.lines.last
         else { return }
-        let side: Side? = metrics.style.isSplit ? selection?.side ?? .right : nil
+        let side: Side? = metrics.style.isSplit ? (held == nil ? nil : selection?.side) ?? .right : nil
         let all =
             Selection.Caret(
                 line: 0, offset: 0)..<Selection.Caret(line: diff.lines.count - 1, offset: last.text.utf16.count)
@@ -480,6 +512,7 @@ extension Canvas {
     }
 
     override func becomeFirstResponder() -> Bool {
+        guard isReading else { return false }
         needsDisplay = true
         return super.becomeFirstResponder()
     }
@@ -512,6 +545,7 @@ extension Canvas {
 
     func show(block id: String) {
         clearReviewLocation()
+        endSelectionDrag()
         guard let index = blocks.firstIndex(where: { $0.id == id }) else { return }
         scroll(toY: tops[index])
     }
@@ -527,6 +561,7 @@ extension Canvas {
     }
 
     func show(thread: ReviewThread) {
+        endSelectionDrag()
         let files = blocks.filter { $0.isFile && $0.path == thread.path }
         guard let block = files.first(where: { $0.threads.contains(thread) }) ?? files.first else { return }
         if block.isCollapsed {
@@ -543,7 +578,10 @@ extension Canvas {
         }
     }
 
+    // Going to another place lets go of the selection that the pointer holds. It ends where it was, instead of
+    // reaching after a pointer that now stands over other code.
     func step(_ step: Step, _ direction: Int) {
+        endSelectionDrag()
         if step == .match { return stepMatch(direction) }
         if step == .note { return stepNote(direction) }
         if step == .file || step == .chapter {

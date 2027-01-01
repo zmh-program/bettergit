@@ -318,6 +318,67 @@ struct FloatingScroller: NSViewRepresentable {
     func updateNSView(_ view: Probe, context: Context) {}
 }
 
+// Lets what SwiftUI scrolls be read with the keys, the way the code is: arrows, Page Up and Down, Space, Home and
+// End. It takes the keys when it arrives and nothing else holds them.
+struct KeyScrolling: NSViewRepresentable {
+    final class Probe: NSView {
+        override var acceptsFirstResponder: Bool { true }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            if let window, window.firstResponder === window { window.makeFirstResponder(self) }
+        }
+
+        override func keyDown(with event: NSEvent) {
+            if enclosingScrollView?.read(event) != true { super.keyDown(with: event) }
+        }
+    }
+
+    func makeNSView(context: Context) -> Probe { Probe() }
+    func updateNSView(_ view: Probe, context: Context) {}
+}
+
+extension NSScrollView {
+    // Moves by the keys that go through something that is read. Returns whether the key was one of them.
+    func read(_ event: NSEvent) -> Bool {
+        let flags = event.modifierFlags.intersection([.command, .control, .option, .shift])
+        let page = max(contentView.bounds.height - 64, 40)
+        if event.charactersIgnoringModifiers == " ", flags.isSubset(of: .shift) {
+            move(by: flags == .shift ? -page : page, isAnimated: true)
+            return true
+        }
+        guard flags.isSubset(of: .command), let key = event.specialKey else { return false }
+        let isCommand = flags == .command
+        switch key {
+        case .downArrow: move(by: isCommand ? .greatestFiniteMagnitude : 66)
+        case .upArrow: move(by: isCommand ? -.greatestFiniteMagnitude : -66)
+        case .pageDown where !isCommand: move(by: page, isAnimated: true)
+        case .pageUp where !isCommand: move(by: -page, isAnimated: true)
+        case .home where !isCommand: move(by: -.greatestFiniteMagnitude)
+        case .end where !isCommand: move(by: .greatestFiniteMagnitude)
+        default: return false
+        }
+        return true
+    }
+
+    private func move(by distance: CGFloat, isAnimated: Bool = false) {
+        let clip = contentView
+        let reach = max(0, (documentView?.frame.height ?? 0) + contentInsets.bottom - clip.bounds.height)
+        let target = NSPoint(x: clip.bounds.minX, y: max(-contentInsets.top, min(clip.bounds.minY + distance, reach)))
+        guard isAnimated, !Motion.isReduced else {
+            clip.scroll(to: target)
+            return reflectScrolledClipView(clip)
+        }
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = 0.24
+            context.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            clip.animator().setBoundsOrigin(target)
+        } completionHandler: { [weak self] in
+            MainActor.assumeIsolated { self?.reflectScrolledClipView(clip) }
+        }
+    }
+}
+
 struct Delta: View {
     let additions, deletions: Int
     var size: CGFloat = 12

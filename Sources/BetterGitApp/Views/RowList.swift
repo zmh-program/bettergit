@@ -224,6 +224,10 @@ final class ListView: NSView, NSViewToolTipOwner {
     private static let legible: CGFloat = 40
     private static let least: CGFloat = 24
     private static let lifted = NSColor(light: 0xFFFFFF, dark: 0x3A3A3E)
+    // How far the pointer goes before a press is a drag.
+    private static let slop: CGFloat = 4
+    // How near its place a row in the air is before it sinks back into the list.
+    private static let clearance: CGFloat = 12
     private static let reading: CGFloat = 66
     private static let figures = NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .regular)
 
@@ -273,10 +277,19 @@ final class ListView: NSView, NSViewToolTipOwner {
         var y: CGFloat
         var gap: Int
         var scroll: DragScroll
+        // How far the row still is from the hand: what the pointer went before it was clear that this is a drag.
+        var lag: Spring
         var isMove: Bool { gap != index && gap != index + 1 }
     }
 
-    private var press: (id: String, y: CGFloat, pick: Pick)?
+    private struct Press {
+        let id: String
+        // Where the pointer went down, in the window. The list can move beneath it.
+        let point: NSPoint
+        let pick: Pick
+    }
+
+    private var press: Press?
     private var drag: Drag?
     // The row drawn above the others: the one in hand, and after that the one on its way to its place.
     private var carried: String?
@@ -289,8 +302,14 @@ final class ListView: NSView, NSViewToolTipOwner {
     private lazy var ticker = Ticker(self) { [weak self] in self?.advance(by: $0) ?? false }
 
     var pressed: String? { drag == nil ? press?.id : nil }
-    var lift: CGFloat { raise.value }
-    var isAnimating: Bool { !raise.isSettled || slides.values.contains { !$0.isSettled } }
+    // A row that leaves its place faster than it rises is as raised as it is far, so its card covers what it passes.
+    var lift: CGFloat {
+        guard let index = carried.flatMap({ id in rows.firstIndex { $0.id == id } }) else { return raise.value }
+        return max(raise.value, min(1, abs(place(of: index).minY - frame(of: index).minY) / Self.clearance))
+    }
+    var isAnimating: Bool {
+        !raise.isSettled || drag?.lag.isSettled == false || slides.values.contains { !$0.isSettled }
+    }
 
     override init(frame: NSRect) {
         super.init(frame: frame)
@@ -373,6 +392,7 @@ final class ListView: NSView, NSViewToolTipOwner {
         }
         slides = moving
         if let carried, !rows.contains(where: { $0.id == carried }) { endDrag() }
+        if let press { hold(press.id) }
         if !slides.isEmpty { animate() }
     }
 
@@ -466,8 +486,24 @@ final class ListView: NSView, NSViewToolTipOwner {
         return low
     }
 
+    // The row that is seen at a height, which is the one a click is meant for. A row in the hand or on its way lies
+    // on the ones in their places, as it is drawn. Where none is seen yet, it is the row that belongs there.
+    private func index(seenAt y: CGFloat) -> Int? {
+        guard drag != nil || !slides.isEmpty else { return index(at: y) }
+        if let index = carried.flatMap({ id in rows.firstIndex { $0.id == id } }), isSeen(index, at: y) { return index }
+        return rows.indices.last { isSeen($0, at: y) } ?? index(at: y)
+    }
+
+    private func isSeen(_ index: Int, at y: CGFloat) -> Bool {
+        let place = place(of: index)
+        return place.minY <= y && y < place.maxY
+    }
+
+    // Whether a press at a height is still on a row, whatever passes over it meanwhile.
+    private func isUnder(_ row: Int, at y: CGFloat) -> Bool { isSeen(row, at: y) || index(seenAt: y) == row }
+
     private func item(under event: NSEvent) -> Int? {
-        index(at: convert(event.locationInWindow, from: nil).y).flatMap { rows[$0].isCaption ? nil : $0 }
+        index(seenAt: convert(event.locationInWindow, from: nil).y).flatMap { rows[$0].isCaption ? nil : $0 }
     }
 
     override func viewWillMove(toWindow newWindow: NSWindow?) {
@@ -484,6 +520,8 @@ final class ListView: NSView, NSViewToolTipOwner {
 
     override func mouseDown(with event: NSEvent) {
         guard isEnabled else { return }
+        // A release that never arrived leaves nothing in the hand.
+        cancelOperation(nil)
         window?.makeFirstResponder(self)
         guard let index = item(under: event) else { return }
         let flags = event.modifierFlags
@@ -492,34 +530,61 @@ final class ListView: NSView, NSViewToolTipOwner {
         let row = rows[index]
         // A row that can be moved is chosen when it is let go, so that dragging it away does not open it.
         guard onMove != nil, row.isMovable else { return onPick(row.id, pick) }
-        press = (row.id, convert(event.locationInWindow, from: nil).y, pick)
-        setNeedsDisplay(frame(of: index))
+        press = Press(id: row.id, point: event.locationInWindow, pick: pick)
+        if isSeen(index, at: convert(event.locationInWindow, from: nil).y) { hold(row.id) }
+        needsDisplay = true
     }
 
     override func mouseDragged(with event: NSEvent) {
-        let y = convert(event.locationInWindow, from: nil).y
-        if drag == nil {
-            guard let press, abs(y - press.y) > 4, let index = rows.firstIndex(where: { $0.id == press.id }) else {
-                return
-            }
-            var (first, last) = (index, index)
-            while first > 0, rows[first - 1].isMovable { first -= 1 }
-            while last < rows.count - 1, rows[last + 1].isMovable { last += 1 }
-            // The row is taken from where it is seen, which may still be on its way to its place, and it does not
-            // jump to make up for the few points the pointer went before it was clear that this is a drag.
-            let top = place(of: index).minY
-            slides[press.id] = nil
-            drag = Drag(
-                id: press.id, index: index, grip: y - top, run: first...last, y: y, gap: index,
-                scroll: DragScroll(event.locationInWindow))
-            (carried, trail) = (press.id, [])
-            raise.target = 1
-        }
+        guard drag != nil || take(with: event) else { return }
         drag?.scroll.point = event.locationInWindow
-        trail.append((event.timestamp, y))
+        trail.append((event.timestamp, convert(event.locationInWindow, from: nil).y))
         if trail.count > 8 { trail.removeFirst() }
         followPointer()
         scrollTicker.start()
+    }
+
+    // A press becomes a drag once the pointer itself has gone a few points. The list moving beneath a pointer at
+    // rest is no drag.
+    private func take(with event: NSEvent) -> Bool {
+        guard let press, abs(event.locationInWindow.y - press.point.y) > Self.slop,
+            let index = rows.firstIndex(where: { $0.id == press.id })
+        else { return false }
+        let held = convert(press.point, from: nil).y
+        guard isUnder(index, at: held) else {
+            cancelOperation(nil)
+            return false
+        }
+        var (first, last) = (index, index)
+        while first > 0, rows[first - 1].isMovable { first -= 1 }
+        while last < rows.count - 1, rows[last + 1].isMovable { last += 1 }
+        // The row is taken from where it is seen, which may still be on its way to its place, at the point it was
+        // pressed at. What the pointer has gone since is made up for in a moment instead of at once, so the row
+        // neither jumps nor stays behind the hand.
+        let place = place(of: index)
+        let grip = min(max(held - place.minY, 0), place.height)
+        let y = convert(event.locationInWindow, from: nil).y
+        slides[press.id] = nil
+        drag = Drag(
+            id: press.id, index: index, grip: grip, run: first...last, y: y, gap: index,
+            scroll: DragScroll(event.locationInWindow),
+            lag: Spring(value: place.minY - (y - grip), target: 0, response: 0.2))
+        (carried, trail) = (press.id, [])
+        raise.target = 1
+        return true
+    }
+
+    // A row that is pressed on its way stops under the pointer, and goes on when it is let go.
+    private func hold(_ id: String) {
+        guard var spring = slides[id] else { return }
+        (spring.target, spring.velocity) = (spring.value, 0)
+        slides[id] = spring
+    }
+
+    private func letGo(_ id: String) {
+        guard let spring = slides[id], spring.target != 0 else { return }
+        slides[id]?.target = 0
+        animate()
     }
 
     @discardableResult func advanceDragScroll(by time: Double) -> Bool {
@@ -532,7 +597,7 @@ final class ListView: NSView, NSViewToolTipOwner {
     }
 
     func followPointer() {
-        guard var moved = drag else { return }
+        guard var moved = drag else { return followPress() }
         let y = convert(moved.scroll.point, from: nil).y
         moved.y = y
         moved.gap = moved.run.first { (tops[$0] + tops[$0 + 1]) / 2 > y } ?? moved.run.upperBound + 1
@@ -544,6 +609,12 @@ final class ListView: NSView, NSViewToolTipOwner {
             }
         }
         animate()
+    }
+
+    // A row that the list carries away from under a pointer at rest is no longer pressed.
+    private func followPress() {
+        guard let press, let index = rows.firstIndex(where: { $0.id == press.id }) else { return }
+        if !isUnder(index, at: convert(press.point, from: nil).y) { cancelOperation(nil) }
     }
 
     override func mouseUp(with event: NSEvent) {
@@ -558,14 +629,17 @@ final class ListView: NSView, NSViewToolTipOwner {
         }
         guard let pressed else { return }
         needsDisplay = true
-        guard isEnabled, visible.contains(point), let index = item(under: event), rows[index].id == pressed.id else {
-            return
-        }
-        onPick(pressed.id, pressed.pick)
+        let row = rows.firstIndex { $0.id == pressed.id }
+        let isMeant = isEnabled && visible.contains(point) && row.map { isUnder($0, at: point.y) } == true
+        letGo(pressed.id)
+        if isMeant { onPick(pressed.id, pressed.pick) }
     }
 
     override func cancelOperation(_ sender: Any?) {
-        if press != nil { needsDisplay = true }
+        if let press {
+            needsDisplay = true
+            letGo(press.id)
+        }
         press = nil
         land(isCancelled: true)
     }
@@ -591,10 +665,12 @@ final class ListView: NSView, NSViewToolTipOwner {
             var spring = slides[row.id] ?? Spring(value: 0, target: 0)
             (spring.value, spring.target) = (top - tops[index], 0)
             // The row that was let go keeps the speed of the hand and may pass its place a little.
-            if row.id == drag.id { (spring.velocity, spring.response, spring.damping) = (speed, 0.3, 0.86) }
+            if row.id == drag.id {
+                (spring.velocity, spring.response, spring.damping) = (speed + drag.lag.velocity, 0.3, 0.86)
+            }
             slides[row.id] = spring.isSettled ? nil : spring
         }
-        raise.target = 0
+        sink()
         animate()
         if isMoved { onMove?(drag.id, next) }
     }
@@ -628,14 +704,22 @@ final class ListView: NSView, NSViewToolTipOwner {
     }
 
     @discardableResult func advance(by time: Double) -> Bool {
-        raise.advance(by: time)
+        drag?.lag.advance(by: time)
         for id in Array(slides.keys) {
             slides[id]?.advance(by: time)
             if let spring = slides[id], spring.isSettled, spring.target == 0 { slides[id] = nil }
         }
+        sink()
+        raise.advance(by: time)
         if drag == nil, raise.isSettled, carried.map({ slides[$0] == nil }) ?? false { carried = nil }
         needsDisplay = true
         return isAnimating
+    }
+
+    // A row in the air lies on the ones it passes, so it stays raised on its card until it is nearly in its place.
+    private func sink() {
+        guard drag == nil, raise.target != 0 else { return }
+        if abs(carried.flatMap { slides[$0]?.value } ?? 0) <= Self.clearance { raise.target = 0 }
     }
 
     // Where a row is seen: in the hand, on its way, or in its place. Past the rows it can sit among, the row in
@@ -646,7 +730,7 @@ final class ListView: NSView, NSViewToolTipOwner {
             return frame.offsetBy(dx: 0, dy: slides[rows[index].id]?.value ?? 0)
         }
         let (low, high) = (tops[drag.run.lowerBound], tops[drag.run.upperBound + 1] - frame.height)
-        let free = drag.y - drag.grip
+        let free = drag.y - drag.grip + drag.lag.value
         let top =
             free < low ? low + Motion.resisted(free - low) : free > high ? high + Motion.resisted(free - high) : free
         return NSRect(x: 0, y: top, width: frame.width, height: frame.height)
@@ -655,7 +739,7 @@ final class ListView: NSView, NSViewToolTipOwner {
     func top(of id: String) -> CGFloat { rows.firstIndex { $0.id == id }.map { place(of: $0).minY } ?? 0 }
 
     override func menu(for event: NSEvent) -> NSMenu? {
-        index(at: convert(event.locationInWindow, from: nil).y).flatMap { makeMenu(rows[$0].id) }
+        index(seenAt: convert(event.locationInWindow, from: nil).y).flatMap { makeMenu(rows[$0].id) }
     }
 
     override func keyDown(with event: NSEvent) {
@@ -926,8 +1010,12 @@ final class ListView: NSView, NSViewToolTipOwner {
     private func drawCarried(_ index: Int, _ context: CGContext) {
         var frame = place(of: index)
         frame.origin.y = pixel(frame.minY)
-        let height = raise.value
-        if isChosen(index) { fill(frame, as: .chosen, context) }
+        let height = lift
+        if isChosen(index) {
+            fill(frame, as: .chosen, context)
+        } else if rows[index].id == pressed {
+            fill(frame, as: .pressed, context)
+        }
         let card = frame.insetBy(dx: inset, dy: 0)
         let shape = Path(roundedRect: card, cornerRadius: 8, style: .continuous).cgPath
         context.saveGState()

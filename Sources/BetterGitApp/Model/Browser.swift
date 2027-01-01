@@ -45,6 +45,22 @@ final class Browser {
         var sidebar = true, files = true
     }
 
+    // What the window has to give, and what each pane takes of it.
+    struct Space: Equatable {
+        var width = 0.0, sidebar = 200.0, list = 316.0, files = 264.0
+
+        // The lists give way to the code before anything else does.
+        var lists: Double { min(list, max(304, width - Room.code)) }
+
+        // What is left beside the code and the lists.
+        func spare(for panes: Panes) -> Double { width - (panes.list ? lists : 0) - Room.code }
+
+        func room(for panes: Panes) -> Room {
+            let spare = spare(for: panes)
+            return Room(sidebar: spare >= sidebar + (panes.files ? files : 0), files: spare >= files)
+        }
+    }
+
     enum Drawer { case sidebar, files }
 
     struct PullKey: Hashable {
@@ -78,13 +94,24 @@ final class Browser {
     private(set) var picks: [Subject] = []
     private(set) var selection: Subject?
     private(set) var lens = Lens.all
-    private(set) var reading: Reading?
-    var mode = Mode.changes
+    // A drawer of files has nothing to show once what is read is a lone file.
+    private(set) var reading: Reading? { didSet { if drawer == .files, !hasFiles { drawer = nil } } }
+    // The code hears of it at once, before the view around it is brought up to date.
+    var mode = Mode.changes { didSet { if mode != oldValue { canvas?.isReading = readsCode } } }
     var tab = Tab.files
     var filter = "" { didSet { if section == .commits, filter != oldValue { searchCommits() } } }
     var pullState = PullState.open { didSet { if pullState != oldValue { load() } } }
     var panes: Panes { didSet { preferences.panes = panes } }
-    var room = Room() { didSet { if room != oldValue { drawer = nil } } }
+    // A drawer stands in for a pane that has no room. When the room is there again, the pane takes its place.
+    var room = Room() {
+        didSet {
+            guard room != oldValue, let drawer, drawer == .sidebar ? room.sidebar : room.files else { return }
+            self.drawer = nil
+            if drawer == .sidebar { panes.sidebar = true } else { panes.files = true }
+        }
+    }
+    // What the room is worked out from. It tells how much of it is left once the panes change.
+    @ObservationIgnored var space: Space?
     var drawer: Drawer?
     var showsPalette = false { didSet { if oldValue, !showsPalette { focusCode() } } }
     var showsHelp = false
@@ -174,6 +201,8 @@ final class Browser {
     var repo: Repository? { if case .project(let repo) = place { repo } else { nil } }
     var book: Book? { reader.value }
     var page: Page? { book?.page }
+    // Whether the code is what the reader shows, and not the conversation or what stands in for a book.
+    var readsCode: Bool { book != nil && (mode == .changes || book?.speaker == nil) }
 
     var entries: [Subject] {
         guard case .project(let repo) = place else { return library.inbox.filter { matches($0) } }
@@ -625,7 +654,12 @@ final class Browser {
     func toggleSidebar() {
         withAnimation(Motion.glide) {
             if !panes.list {
-                panes = Panes(sidebar: true, list: true, files: panes.files)
+                // The lists come back with the sidebar and take room of their own. Where none is left beside them,
+                // the sidebar comes as a drawer at once instead of waiting to be asked for again.
+                let restored = Panes(sidebar: true, list: true, files: panes.files)
+                let hasRoom = space?.room(for: restored).sidebar ?? room.sidebar
+                panes = restored
+                if !hasRoom { drawer = .sidebar }
             } else if room.sidebar {
                 panes.sidebar.toggle()
             } else {
@@ -634,7 +668,9 @@ final class Browser {
         }
     }
 
+    // A lone file has no outline, so there is nothing to show or to hide.
     func toggleFiles() {
+        guard hasFiles else { return }
         withAnimation(Motion.glide) {
             if room.files { panes.files.toggle() } else { drawer = drawer == .files ? nil : .files }
         }
@@ -648,6 +684,7 @@ final class Browser {
     func closeDrawer() { if drawer != nil { withAnimation(Motion.glide) { drawer = nil } } }
 
     func isShowing(_ drawer: Drawer) -> Bool {
+        if drawer == .files, !hasFiles { return false }
         if self.drawer == drawer { return true }
         return drawer == .sidebar ? panes.sidebar && panes.list && room.sidebar : panes.files && room.files
     }
@@ -968,7 +1005,7 @@ final class Browser {
     }
 
     private func focusCode() {
-        if let canvas, book != nil, mode == .changes { canvas.window?.makeFirstResponder(canvas) }
+        if let canvas, readsCode { canvas.window?.makeFirstResponder(canvas) }
     }
 }
 

@@ -577,3 +577,16 @@ private func long(_ before: Int = 20) -> String {
         #expect(next[.imports] == .safe && Preferences(store: store).style.rules == next)
     }
 }
+
+@Test @MainActor func whatIsSaidOfFoldedLinesGoesWithSmartReading() async throws {
+    let (canvas, scroll, block) = try await open(mixed)
+    defer { withExtendedLifetime(scroll) {} }
+    let digest = try #require(digests(block.layout(canvas.metrics)).first)
+    canvas.hover(Canvas.Hover(block: block.id, digest: digest, isLink: false))
+    #expect(canvas.toolTip?.isEmpty == false)
+    var rules = Rules()
+    rules.isOn = false
+    canvas.apply(Style(rules: rules), sieve: Sieve())
+    #expect(canvas.hoveredDigest == nil && canvas.toolTip == nil)
+    canvas.present(nil)
+}
