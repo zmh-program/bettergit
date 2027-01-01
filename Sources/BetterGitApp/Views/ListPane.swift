@@ -201,7 +201,8 @@ private struct Entries: View {
             case .pull(let pr, _):
                 .pull(
                     subject, pr, project: browser.repo == nil ? library.title(of: subject.repo) : nil,
-                    reviewed: library.reviewed[pr.id], face: library.faces.face(of: pr.author, at: pr.avatarURL))
+                    reviewed: library.reviewed[pr.id], face: library.faces.face(of: pr.author, at: pr.avatarURL),
+                    remark: library.remarks[pr])
             case .commit(let commit): .commit(subject.item, commit)
             case .worktree(let tree, _):
                 .worktree(subject, tree, browser.worktreeStats[tree.path], footprint.usage[tree.path], largest: largest)
@@ -276,6 +277,10 @@ private struct EntryList: View {
         let menu = NSMenu()
         let browser = browser
         let library = library
+        if let pr = subject.pull {
+            menu.append(library.remarks, on: pr)
+            menu.addItem(.separator())
+        }
         if let url = subject.webURL {
             menu.append("Open on GitHub") { NSWorkspace.shared.open(url) }
             menu.append("Copy Link") { NSPasteboard.general.copy(url.absoluteString) }
@@ -308,7 +313,9 @@ private struct EntryList: View {
     fileprivate static let hash = NSFont.monospacedSystemFont(ofSize: 12, weight: .regular)
 
     // Who, which and when. The author is their picture, and the name is there for the pointer.
-    static func pull(_ subject: Subject, _ pr: PullRequest, project: String?, reviewed: String?, face: Face) -> Row {
+    static func pull(
+        _ subject: Subject, _ pr: PullRequest, project: String?, reviewed: String?, face: Face, remark: Remark = .empty
+    ) -> Row {
         var details = [Piece.avatar(pr.author, face)]
         if let project { details.append(Piece(text: project, font: small)) }
         // The number can go where there is little room. The reader names it too.
@@ -325,7 +332,7 @@ private struct EntryList: View {
         return Row(
             id: subject.item, title: Piece(text: pr.title, color: Theme.text, font: strong), lines: 2,
             icon: Piece(glyph: pr.glyph, color: pr.color),
-            details: details, trailing: delta(pr.additions, pr.deletions), help: pr.title
+            remark: remark, details: details, trailing: delta(pr.additions, pr.deletions), help: pr.title
         )
     }
 

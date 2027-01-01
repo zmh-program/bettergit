@@ -284,7 +284,7 @@ private struct NodeView: View {
     }
 
     private func prose(_ text: AttributedString, size: CGFloat, weight: Font.Weight = .regular) -> some View {
-        Text(text).font(.system(size: size, weight: weight)).lineSpacing(4).textSelection(.enabled).fixedSize(
+        PlatedText(text).font(.system(size: size, weight: weight)).lineSpacing(4).textSelection(.enabled).fixedSize(
             horizontal: false, vertical: true)
     }
 

@@ -116,11 +116,11 @@ extension Canvas {
         // Folded it is a plate among the lines. Open it is the title of those below it.
         if hover != nil || !digest.isOpen {
             (hover == nil ? Theme.raised : Theme.hover).setFill()
-            rect.fill()
+            context.fill(plate: Self.plate(in: rect))
         }
         if isChosen(digest, in: block) {
             NSColor.unemphasizedSelectedTextBackgroundColor.withAlphaComponent(0.5).setFill()
-            rect.fill()
+            context.fill(plate: Self.plate(in: rect))
         }
         let caption = caption(for: digest, in: layout, diff, isLinkHovered: hover?.isLink == true)
         Chevron.draw(isFolded: !digest.isOpen, in: self, top: rect.midY - Metrics.header / 2, context)

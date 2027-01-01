@@ -33,6 +33,7 @@ final class Library {
     let backend: any Backend
     let footprint: Footprint
     let viewed: Viewed
+    let remarks: Remarks
     let faces: Faces
     let insights: Insights
     let reach: Reach
@@ -78,6 +79,7 @@ final class Library {
         self.store = store
         footprint = Footprint(backend: backend, store: store)
         viewed = Viewed(store: store)
+        remarks = Remarks(store: store)
         faces = Faces(backend: backend)
         let insights = Insights(backend: backend)
         insights.configure(.saved(in: store))

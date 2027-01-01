@@ -736,11 +736,12 @@ extension NSMenu {
         @objc func fire() { run() }
     }
 
-    @MainActor func append(_ title: String, _ run: @escaping () -> Void) {
+    @MainActor @discardableResult func append(_ title: String, _ run: @escaping () -> Void) -> NSMenuItem {
         let action = Action(run)
         let item = NSMenuItem(title: title, action: #selector(Action.fire), keyEquivalent: "")
         item.target = action
         item.representedObject = action
         addItem(item)
+        return item
     }
 }

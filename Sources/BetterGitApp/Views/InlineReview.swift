@@ -134,7 +134,7 @@ struct InlineReview: View {
             .font(.system(size: 13))
             if !key.folded {
                 let size = max(14, key.size + 0.5)
-                Text(NoteText.styled(mark.explanation, size: size))
+                PlatedText(NoteText.styled(mark.explanation, size: size))
                     .font(.system(size: size)).lineSpacing(3)
                     .foregroundStyle(Color.ink).textSelection(.enabled)
                     .fixedSize(horizontal: false, vertical: true)

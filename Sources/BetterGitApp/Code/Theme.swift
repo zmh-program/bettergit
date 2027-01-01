@@ -72,6 +72,14 @@ enum Theme {
     private static let tag = NSColor(light: 0x1B6CA3, dark: 0x82C1EE)
 }
 
+extension CGContext {
+    // Fills a plate in the color that is set. Its corners bend the way those of the system do.
+    func fill(plate: CGRect) {
+        addPath(Path(roundedRect: plate, cornerRadius: 8, style: .continuous).cgPath)
+        fillPath()
+    }
+}
+
 extension Color {
     static let surface = Color(nsColor: Theme.surface)
     static let raised = Color(nsColor: Theme.raised)

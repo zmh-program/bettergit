@@ -91,6 +91,64 @@ struct OfflineBadge: View {
     }
 }
 
+// Words that have a color behind them, such as code, stand on a plate with round corners. A text fills that color
+// square, so it is taken out of the text and drawn behind it. Choosing and copying the words stay up to the text.
+struct PlatedText: View {
+    private struct Plate: TextAttribute {}
+
+    let text: AttributedString
+
+    init(_ text: AttributedString) { self.text = text }
+
+    var body: some View {
+        if let color = text.runs.lazy.compactMap(\.backgroundColor).first {
+            Text(LocalizedStringKey(stringInterpolation: parts))
+                .backgroundPreferenceValue(Text.LayoutKey.self) { texts in
+                    GeometryReader { proxy in
+                        Path { path in
+                            for text in texts {
+                                let origin = proxy[text.origin]
+                                for plate in Self.plates(in: text.layout) {
+                                    path.addRoundedRect(
+                                        in: plate.offsetBy(dx: origin.x, dy: origin.y).insetBy(dx: -1.5, dy: 0),
+                                        cornerSize: CGSize(width: 4, height: 4))
+                                }
+                            }
+                        }
+                        .fill(color)
+                    }
+                }
+        } else {
+            Text(text)
+        }
+    }
+
+    private var parts: LocalizedStringKey.StringInterpolation {
+        var parts = LocalizedStringKey.StringInterpolation(literalCapacity: 0, interpolationCount: 0)
+        for (color, range) in text.runs[\.backgroundColor] {
+            var words = AttributedString(text[range])
+            words.backgroundColor = nil
+            parts.appendInterpolation(color == nil ? Text(words) : Text(words).customAttribute(Plate()))
+        }
+        return parts
+    }
+
+    // Words in several fonts are several runs, and still one plate on each of their lines.
+    private static func plates(in layout: Text.Layout) -> [CGRect] {
+        var plates: [CGRect] = []
+        for line in layout {
+            var isOpen = false
+            for run in line {
+                let isPlated = run[Plate.self] != nil
+                let box = run.typographicBounds.rect
+                if isPlated { plates.append(isOpen ? plates.removeLast().union(box) : box) }
+                isOpen = isPlated
+            }
+        }
+        return plates
+    }
+}
+
 struct Segments<Value: Hashable>: View {
     let items: [(value: Value, title: String)]
     let selection: Value

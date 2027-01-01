@@ -115,12 +115,15 @@ extension Canvas {
             edge: metrics.numberEdge(diff.digits), context)
     }
 
+    // What a row that stands for lines fills. It starts where the edge along an open group does.
+    static func plate(in row: NSRect) -> NSRect { row.insetBy(dx: 6, dy: 3) }
+
     func drawSeparator(
         in rect: NSRect, isHovered: Bool, title: String, scope: String?, gutter: CGFloat, edge: CGFloat,
         _ context: CGContext
     ) {
         (isHovered ? Theme.hover : Theme.raised).setFill()
-        rect.fill()
+        context.fill(plate: Self.plate(in: rect))
         let baseline = rect.midY + 4
         let dots = label("⋯", font: .systemFont(ofSize: 14, weight: .semibold), color: Theme.secondary)
         draw(dots, at: NSPoint(x: edge - CTLineGetTypographicBounds(dots, nil, nil, nil), y: baseline), in: context)

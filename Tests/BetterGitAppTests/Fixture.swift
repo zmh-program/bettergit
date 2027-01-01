@@ -1,4 +1,4 @@
-import Foundation
+import AppKit
 import Testing
 
 @testable import BetterGitApp
@@ -205,5 +205,41 @@ struct Place {
     func look() -> Date {
         looks += 1
         return time
+    }
+}
+
+// The colors of a view as it is drawn, each by its place in it.
+@MainActor func colors(of view: NSView) throws -> (_ x: CGFloat, _ y: CGFloat) -> NSColor? {
+    let bitmap = try #require(view.bitmapImageRepForCachingDisplay(in: view.bounds))
+    view.cacheDisplay(in: view.bounds, to: bitmap)
+    let scale = CGFloat(bitmap.pixelsHigh) / view.bounds.height
+    return { bitmap.colorAt(x: Int($0 * scale), y: Int($1 * scale))?.usingColorSpace(.sRGB) }
+}
+
+extension NSColor {
+    // The color an appearance draws, in the space of the pictures taken above.
+    func drawn(isDark: Bool = false) -> NSColor {
+        var drawn = self
+        NSAppearance(named: isDark ? .darkAqua : .aqua)?.performAsCurrentDrawingAppearance {
+            drawn = usingColorSpace(.sRGB) ?? self
+        }
+        return drawn
+    }
+
+    func isLike(_ other: NSColor?) -> Bool {
+        guard let other else { return false }
+        return abs(redComponent - other.redComponent) < 0.01 && abs(greenComponent - other.greenComponent) < 0.01
+            && abs(blueComponent - other.blueComponent) < 0.01
+    }
+
+    // How well one of them is told from the other, from 1 to 21.
+    func contrast(to other: NSColor) -> CGFloat {
+        func light(_ color: NSColor) -> CGFloat {
+            let parts = [color.redComponent, color.greenComponent, color.blueComponent]
+                .map { $0 <= 0.04045 ? $0 / 12.92 : pow(($0 + 0.055) / 1.055, 2.4) }
+            return 0.2126 * parts[0] + 0.7152 * parts[1] + 0.0722 * parts[2]
+        }
+        let (mine, theirs) = (light(self), light(other))
+        return (max(mine, theirs) + 0.05) / (min(mine, theirs) + 0.05)
     }
 }

@@ -201,8 +201,13 @@ final class FileHeader: NSView {
 
     override func draw(_ dirtyRect: NSRect) {
         guard let context = NSGraphicsContext.current?.cgContext else { return }
-        (isPressed ? Theme.hover : Theme.raised).setFill()
+        // Code passes under the header, so it reaches from edge to edge. What is pressed is a plate on it.
+        Theme.raised.setFill()
         bounds.fill()
+        if isPressed {
+            Theme.hover.setFill()
+            context.fill(plate: bounds.insetBy(dx: 6, dy: 4))
+        }
         if content.isPinned || content.isCollapsed {
             Theme.line.setFill()
             NSRect(x: 0, y: bounds.height - 1, width: bounds.width, height: 1).fill()

@@ -72,6 +72,8 @@ struct Row: Identifiable, Equatable {
     var icon: Piece?
     var iconWidth: CGFloat = 16
     var indent: CGFloat = 0
+    // Stands in the upper right corner. An empty one keeps its room, so that a title never wraps anew around it.
+    var remark: Remark?
     var details: [Piece] = []
     var trailing: [Piece] = []
     var height: CGFloat = 28
@@ -84,7 +86,8 @@ struct Row: Identifiable, Equatable {
     var help = ""
 
     var label: String {
-        (([title] + details + trailing).map(\.label) + [icon?.mark?.label ?? "", meter?.label ?? ""])
+        ([title.label, remark?.note ?? ""] + (details + trailing).map(\.label)
+            + [icon?.mark?.label ?? "", meter?.label ?? ""])
             .filter { !$0.isEmpty }.joined(separator: ", ")
     }
 
@@ -216,6 +219,7 @@ final class ListView: NSView, NSViewToolTipOwner {
     private static let glyph: CGFloat = 16
     private static let avatar: CGFloat = 16
     private static let meter: CGFloat = 16
+    private static let corner: CGFloat = 22
     // As much of a name as it takes to tell it from the others, and as little as is worth showing.
     private static let legible: CGFloat = 40
     private static let least: CGFloat = 24
@@ -231,7 +235,8 @@ final class ListView: NSView, NSViewToolTipOwner {
     private var owesReveal = false
     private var marked: Set<String> = []
     private var offsets: [String: CGFloat] = [:]
-    private var wraps: [String: Bool] = [:]
+    // How long the titles are that may take two lines.
+    private var lengths: [String: CGFloat] = [:]
     private var size = NSSize.zero
     private var hovered: Int?
     private var isAtEnd = false
@@ -381,7 +386,6 @@ final class ListView: NSView, NSViewToolTipOwner {
     func fit() {
         guard let content = enclosingScrollView?.contentSize, content != size else { return }
         let isFirst = size.width == 0
-        if content.width != size.width { wraps = [:] }
         size = content
         measure()
         if isFirst { revealSelection() }
@@ -413,15 +417,14 @@ final class ListView: NSView, NSViewToolTipOwner {
         guard !row.details.isEmpty else { return row.height }
         let meter: CGFloat = row.meter == nil ? 0 : Self.meter
         guard row.lines > 1 else { return 56 + meter }
-        let text = row.title.text
-        if let isWrapped = wraps[text] { return (isWrapped ? 73 : 56) + meter }
-        let isWrapped = width(row.title) > textWidth(of: row)
-        wraps[text] = isWrapped
-        return (isWrapped ? 73 : 56) + meter
+        let length = lengths[row.title.text] ?? width(row.title)
+        lengths[row.title.text] = length
+        return (length > textWidth(of: row) ? 73 : 56) + meter
     }
 
     private func textWidth(of row: Row) -> CGFloat {
         size.width - 2 * (inset + Self.padding) - row.indent - (row.icon == nil ? 0 : row.iconWidth + 8)
+            - (row.remark == nil ? 0 : Self.corner)
     }
 
     func checkEnd() {
@@ -696,38 +699,41 @@ final class ListView: NSView, NSViewToolTipOwner {
         _ view: NSView, stringForToolTip tag: NSView.ToolTipTag, point: NSPoint, userData data: UnsafeMutableRawPointer?
     ) -> String {
         guard let index = index(at: point.y) else { return "" }
-        let span = spans(inRow: index).first { $0.frame.contains(point) }
-        return span?.piece.note ?? rows[index].help
+        return spans(inRow: index).first { $0.frame.contains(point) }?.note ?? rows[index].help
     }
 
-    // A detail that has something of its own to say gets its own area. Around those, the row speaks.
-    private func tipAreas(of index: Int) -> [NSRect] {
+    // What has something of its own to say gets its own area. Around those, the row speaks.
+    func tipAreas(of index: Int) -> [NSRect] {
         let whole = frame(of: index)
-        let spans = spans(inRow: index)
-        guard let line = spans.first?.frame else { return rows[index].help.isEmpty ? [] : [whole] }
-        var areas = spans.map(\.frame)
+        var areas = spans(inRow: index).map(\.frame)
         guard !rows[index].help.isEmpty else { return areas }
-        areas.append(NSRect(x: whole.minX, y: whole.minY, width: whole.width, height: line.minY - whole.minY))
-        areas.append(NSRect(x: whole.minX, y: line.maxY, width: whole.width, height: whole.maxY - line.maxY))
-        var left = whole.minX
-        for span in spans {
-            areas.append(NSRect(x: left, y: line.minY, width: span.frame.minX - left, height: line.height))
-            left = span.frame.maxX
+        var top = whole.minY
+        for (y, line) in Dictionary(grouping: areas, by: \.minY).sorted(by: { $0.key < $1.key }) {
+            areas.append(NSRect(x: whole.minX, y: top, width: whole.width, height: y - top))
+            var left = whole.minX
+            for span in line {
+                areas.append(NSRect(x: left, y: y, width: span.minX - left, height: span.height))
+                left = span.maxX
+            }
+            areas.append(NSRect(x: left, y: y, width: whole.maxX - left, height: line[0].height))
+            top = y + line[0].height
         }
-        areas.append(NSRect(x: left, y: line.minY, width: whole.maxX - left, height: line.height))
+        areas.append(NSRect(x: whole.minX, y: top, width: whole.width, height: whole.maxY - top))
         return areas.filter { $0.width > 0 && $0.height > 0 }
     }
 
-    // The pieces that explain themselves, where they stand on the lower line of a row.
-    private func spans(inRow index: Int) -> [(piece: Row.Piece, frame: NSRect)] {
+    // What explains itself, and where it stands: the remark in the corner, and the pieces on the lower line of a row.
+    private func spans(inRow index: Int) -> [(note: String, frame: NSRect)] {
         let row = rows[index]
         guard !row.details.isEmpty, size.width > 0 else { return [] }
         var frame = frame(of: index).insetBy(dx: inset + Self.padding, dy: 0)
         if row.meter != nil { frame.size.height -= Self.meter }
         let foot = foot(of: row, in: frame)
-        return (foot.details + foot.trailing).filter { !$0.piece.note.isEmpty }.map {
-            ($0.piece, NSRect(x: $0.x, y: frame.maxY - 27, width: $0.room, height: 20))
+        let corner = NSRect(x: frame.maxX - Self.corner, y: frame.minY + 8, width: Self.corner, height: 20)
+        let below = (foot.details + foot.trailing).map {
+            ($0.piece.note, NSRect(x: $0.x, y: frame.maxY - 27, width: $0.room, height: 20))
         }
+        return ([(row.remark?.note ?? "", corner)] + below).filter { !$0.0.isEmpty }
     }
 
     // A piece where it stands on the lower line of a row.
@@ -969,6 +975,13 @@ final class ListView: NSView, NSViewToolTipOwner {
             }
             right -= 4
         }
+        if isTall, let remark = row.remark {
+            if let picture = remark.picture {
+                let place = NSPoint(x: right - picture.size.width, y: pixel(center - picture.size.height / 2))
+                picture.draw(in: NSRect(origin: place, size: picture.size))
+            }
+            right -= Self.corner
+        }
 
         let limit = right - left
         let title = line(row.title)
@@ -980,7 +993,8 @@ final class ListView: NSView, NSViewToolTipOwner {
             let count = CTTypesetterSuggestLineBreak(typesetter, 0, limit)
             draw(CTTypesetterCreateLine(typesetter, CFRange(location: 0, length: count)), x: left, baseline, context)
             let rest = CTTypesetterCreateLine(typesetter, CFRange(location: count, length: text.length - count))
-            draw(truncated(rest, to: limit, row.truncation, row.title), x: left, baseline + 17, context)
+            draw(
+                truncated(rest, to: frame.maxX - left, row.truncation, row.title), x: left, baseline + 17, context)
         } else {
             draw(truncated(title, to: limit, row.truncation, row.title), x: left, baseline, context)
         }

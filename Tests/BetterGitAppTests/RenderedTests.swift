@@ -422,7 +422,7 @@ private let versions: [(before: [String], after: [String])] = [
     canvas.cacheDisplay(in: canvas.bounds, to: bitmap)
     let scale = CGFloat(bitmap.pixelsHigh) / canvas.bounds.height
     let y = canvas.tops[index] + Metrics.header + sheet.tops[row] + Metrics.gap / 2
-    let color = try #require(bitmap.colorAt(x: 8, y: Int(y * scale))?.usingColorSpace(.sRGB))
+    let color = try #require(bitmap.colorAt(x: Int(8 * scale), y: Int(y * scale))?.usingColorSpace(.sRGB))
     let wanted = try #require(Theme.raised.usingColorSpace(.sRGB))
     #expect(abs(color.redComponent - wanted.redComponent) < 0.01)
 }
