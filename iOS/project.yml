@@ -1,0 +1,57 @@
+name: Better Git
+options:
+  deploymentTarget:
+    iOS: '26.0'
+  createIntermediateGroups: true
+settings:
+  SWIFT_VERSION: '6.0'
+  SWIFT_STRICT_CONCURRENCY: complete
+  SWIFT_DEFAULT_ACTOR_ISOLATION: nonisolated
+  SUPPORTS_MACCATALYST: NO
+  SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD: NO
+  ENABLE_USER_SCRIPT_SANDBOXING: YES
+  MARKETING_VERSION: '1.0'
+  CURRENT_PROJECT_VERSION: '1'
+  # The client ID of a GitHub App with device flow. While it is empty, only tokens are offered for signing in.
+  GITHUB_CLIENT_ID: ''
+  # The name of that app in its address, github.com/apps/<name>. It leads to where people choose their repositories.
+  GITHUB_APP_SLUG: ''
+targets:
+  Better Git:
+    type: application
+    platform: iOS
+    sources:
+      - Sources
+      - Assets.xcassets
+    settings:
+      TARGETED_DEVICE_FAMILY: '1'
+      PRODUCT_BUNDLE_IDENTIFIER: local.bettergit.iphone
+      PRODUCT_MODULE_NAME: BetterGitPhone
+      ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+      ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
+    info:
+      path: Info.plist
+      properties:
+        CFBundleDisplayName: Better Git
+        GitHubClientID: $(GITHUB_CLIENT_ID)
+        GitHubAppSlug: $(GITHUB_APP_SLUG)
+        CFBundleURLTypes:
+          - CFBundleTypeRole: Viewer
+            CFBundleURLName: local.bettergit.iphone
+            CFBundleURLSchemes: [bettergit]
+        UIApplicationSceneManifest:
+          UIApplicationSupportsMultipleScenes: false
+        UILaunchScreen: {}
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+schemes:
+  Better Git:
+    build:
+      targets:
+        Better Git: all
+    run:
+      config: Debug
+    archive:
+      config: Release
