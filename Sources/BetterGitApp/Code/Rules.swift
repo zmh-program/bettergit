@@ -2,6 +2,8 @@ import Foundation
 
 // How much of what needs no reading folds away. The lines themselves are never changed.
 struct Rules: Equatable {
+    static let symbol = "book"
+
     enum Level: Int, CaseIterable {
         // Shown like any other change.
         case show
@@ -94,7 +96,7 @@ struct Tally: Equatable {
         return kinds.count == 1 ? "\(kinds[0].title) only" : "Mechanical only"
     }
 
-    var symbol: String { kinds.count == 1 ? kinds[0].symbol : "eyeglasses" }
+    var symbol: String { kinds.count == 1 ? kinds[0].symbol : Rules.symbol }
 
     private var kinds: [ReadingGroup.Kind] { ReadingGroup.Kind.all.filter { (shares[$0]?.folded ?? 0) > 0 } }
 

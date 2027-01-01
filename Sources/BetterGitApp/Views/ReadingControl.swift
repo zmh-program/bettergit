@@ -21,7 +21,7 @@ struct ReadingControl: View {
                         .contentTransition(.numericText(value: Double(remaining)))
                         .transition(.opacity)
                 }
-                Image(systemName: "eyeglasses").font(.system(size: 14, weight: .medium))
+                Image(systemName: Rules.symbol).font(.system(size: 14, weight: .medium))
             }
         }
         .buttonStyle(PressStyle(isOn: isOpen, isHovered: isHovered, isLabelled: remaining != nil))
