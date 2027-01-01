@@ -160,6 +160,7 @@ private struct ReaderHeader: View {
                 ) {
                     browser.markReviewed()
                 }
+                .disabled(!browser.canMarkReviewed)
             }
             if let url = browser.webURL {
                 IconButton(title: "Open on GitHub (O)", symbol: "arrow.up.forward") { openURL(url) }

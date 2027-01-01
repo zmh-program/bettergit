@@ -117,6 +117,55 @@ private func tracing(commit delay: Duration = .zero) -> Fixture {
     }
 }
 
+@Test @MainActor func aReviewKeepsItsOpenComparisonAndAdvancesOnTheNextPush() async throws {
+    try await withStore { store in
+        let browser = try await reading(tracing(), store)
+        browser.markReviewed()
+        let second = PullRequest.fixture(1, head: "second")
+        browser.reconcile([Subject(repo: pull.repo, kind: .pull(second, .all))])
+        browser.setLens(.since(request.head))
+        try await reach { browser.book?.reading == browser.reading }
+        let page = browser.page
+        browser.library.mark(second, as: .reviewed)
+        #expect(browser.page === page)
+        #expect(browser.reviewBase == request.head)
+        let third = PullRequest.fixture(1, head: "third")
+        browser.reconcile([Subject(repo: pull.repo, kind: .pull(third, .all))])
+        #expect(browser.lens == .since(second.head))
+        #expect(browser.reading?.single?.comparison == .pull(third, since: second.head))
+        browser.reconcile([Subject(repo: pull.repo, kind: .pull(second, .all))])
+        #expect(browser.lens == .all && browser.reviewBase == nil)
+    }
+}
+
+@Test @MainActor func theReaderCannotMarkARevisionHiddenBehindThePreviousPage() async throws {
+    try await withStore { store in
+        let browser = try await reading(tracing(), store)
+        browser.markReviewed()
+        let next = PullRequest.fixture(1, head: "second")
+        browser.reconcile([Subject(repo: pull.repo, kind: .pull(next, .all))])
+        #expect(browser.book?.reading.pull == request)
+        browser.markReviewed()
+        #expect(browser.reviewBase == request.head)
+        try await reach { browser.book?.reading.pull == next }
+        browser.markReviewed()
+        #expect(browser.reviewBase == nil)
+        browser.open(.pull(2))
+        browser.markReviewed()
+        #expect(!browser.library.isReviewed(.fixture(2)))
+    }
+}
+
+@Test @MainActor func theListRestoresOldReviewMarksWithoutOpeningEachPull() async throws {
+    try await withStore { store in
+        let browser = browser(Fixture(reviewCheckpoint: "head-7"), store)
+        browser.reconcile([.pull(7), .pull(8)])
+        try await reach { browser.library.isReviewed(.fixture(7)) }
+        #expect(!browser.library.isReviewed(.fixture(8)))
+        #expect(browser.reading == nil)
+    }
+}
+
 @Test @MainActor func commentsStayWithTheWholePullRequest() async throws {
     let talk = Discussion(
         comments: [], threads: [.fixture("new", "a.swift", .right, line: 2)], lastReviewSHA: nil, head: "head-1",

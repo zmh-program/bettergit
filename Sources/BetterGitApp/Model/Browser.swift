@@ -604,6 +604,13 @@ final class Browser {
     }
 
     func reconcile(_ entries: [Subject]) {
+        // The inbox only restores open pulls. Also recover marks in cached and paged project lists.
+        let pulls = entries.compactMap(\.pull)
+        if !pulls.isEmpty {
+            Task { [library] in
+                for pr in pulls { await library.recall(pr) }
+            }
+        }
         let fresh = Dictionary(entries.map { ($0.item, $0) }, uniquingKeysWith: { first, _ in first })
         let current = picks.map { pick -> Subject in
             guard let new = fresh[pick.item] else { return pick }
@@ -619,6 +626,10 @@ final class Browser {
         picks = current
         selection = selection.flatMap { cursor in current.first { $0.item == cursor.item } } ?? selection
         if case .commits = lens { lens = .all }
+        if case .since(let previous) = lens, let pr = current.first?.pull {
+            let base = library.reviewHeads[pr.id] ?? previous
+            lens = base == pr.head ? .all : .since(base)
+        }
         read()
     }
 
@@ -891,12 +902,22 @@ final class Browser {
     // The commit a review last reached, when the pull request has moved on since.
     var reviewBase: String? {
         guard let pr = reading?.pull else { return nil }
+        // Keep the comparison under the reader's eyes until they leave it or a new revision arrives.
+        if case .since(let base) = lens { return base }
         let talk = book?.reading.pull?.id == pr.id ? book?.speaker?.discussion : nil
         guard let sha = library.reviewHeads[pr.id] ?? talk?.lastReviewSHA, sha != pr.head else { return nil }
         return sha
     }
 
-    func markReviewed() { if let pr = reading?.pull { library.mark(pr, as: .reviewed) } }
+    var canMarkReviewed: Bool {
+        guard let pr = reading?.pull else { return false }
+        guard let book else { return true }
+        return book.reading.pull?.id == pr.id && book.reading.pull?.head == pr.head
+    }
+
+    func markReviewed() {
+        if canMarkReviewed, let pr = reading?.pull { library.mark(pr, as: .reviewed) }
+    }
 
     // The page on GitHub for what is on screen: the chapter being read, or the pull request around it.
     var webURL: URL? {

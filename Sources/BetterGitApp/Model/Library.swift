@@ -52,6 +52,7 @@ final class Library {
     private(set) var isSetUp: Bool
     private(set) var inbox: [Subject] = []
     private(set) var reviewHeads: [String: String] = [:]
+    @ObservationIgnored private var missingReviewHeads: Set<String> = []
     private(set) var isDiscovering = false
     private(set) var isRefreshing = false
     private(set) var failure: String?
@@ -467,7 +468,11 @@ final class Library {
     }
 
     func recall(_ pr: PullRequest) async {
-        guard reviewHeads[pr.id] == nil, let sha = await backend.reviewedSHA(pr) else { return }
+        guard reviewHeads[pr.id] == nil, !missingReviewHeads.contains(pr.id) else { return }
+        guard let sha = await backend.reviewedSHA(pr) else {
+            if !Task.isCancelled { missingReviewHeads.insert(pr.id) }
+            return
+        }
         guard reviewHeads[pr.id] == nil else { return }
         reviewHeads[pr.id] = sha
         if sha == pr.head { remarks.restoreReview(on: pr) }
