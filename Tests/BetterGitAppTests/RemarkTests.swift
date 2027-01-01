@@ -13,15 +13,15 @@ private func saved(_ store: UserDefaults) -> [String: String]? {
     try await withStore { store in
         let remarks = Remarks(store: store)
         #expect(remarks[.fixture(7)] == .empty)
-        remarks[.fixture(7)] = .doubted
-        remarks[.fixture(8)] = .later
+        remarks.set(.doubted, on: .fixture(7))
+        remarks.set(.later, on: .fixture(8))
         #expect(remarks[.fixture(7)] == .doubted && remarks[.fixture(7, in: "test/two")] == .empty)
 
         // Kept between launches, and for the same pull request after it was pushed to.
         let later = Remarks(store: store)
         #expect(later[.fixture(7, head: "newer")] == .doubted)
-        later[.fixture(7)] = .empty
-        #expect(saved(store) == ["test/one#8": "later"])
+        later.set(.empty, on: .fixture(7))
+        #expect(saved(store) == ["test/one#7": "empty", "test/one#8": "later"])
     }
 }
 
@@ -30,27 +30,69 @@ private func saved(_ store: UserDefaults) -> [String: String]? {
         store.set(["test/one#7": "praised"], forKey: "remarks")
         let remarks = Remarks(store: store)
         #expect(remarks[.fixture(7)] == .empty)
-        remarks[.fixture(8)] = .reviewed
+        remarks.set(.reviewed, on: .fixture(8))
+        remarks.restoreReview(on: .fixture(7))
         #expect(saved(store) == ["test/one#7": "praised", "test/one#8": "reviewed"])
     }
 }
 
-@Test @MainActor func aRemarkIsNothingButARemark() async throws {
+@Test @MainActor func menuAndReaderShareOneReviewMarkAndKeepItsComparisonPoint() async throws {
     try await withStore { store in
         let library = Library(backend: Fixture(), store: store, folders: [])
-        library.remarks[.fixture(7)] = .reviewed
-        #expect(!library.isReviewed(.fixture(7)))
-        library.markReviewed(.fixture(8))
-        #expect(library.remarks[.fixture(8)] == .empty)
+        let pull = PullRequest.fixture(7)
+        let newer = PullRequest.fixture(7, head: "next")
+        @MainActor func menu(_ request: PullRequest) -> NSMenu {
+            let menu = NSMenu()
+            menu.append(library, on: request)
+            return menu
+        }
+        @MainActor func choose(_ name: String, on request: PullRequest) throws {
+            let option = try #require(menu(request).items.first { $0.title == name })
+            _ = (option.target as? NSObject)?.perform(option.action)
+        }
+        try choose("Reviewed", on: pull)
+        #expect(library.isReviewed(pull))
+        #expect(library.reviewHeads[pull.id] == pull.head)
+        #expect(!library.isReviewed(.fixture(7, in: "test/two")))
+        #expect(library.isReviewed(newer))
+        try choose("Doubted", on: newer)
+        #expect(!library.isReviewed(newer))
+        #expect(library.reviewHeads[pull.id] == pull.head)
+        library.mark(newer, as: .reviewed)
+        #expect(menu(newer).items.filter { $0.state == .on }.map(\.title) == ["Reviewed"])
+        #expect(library.remarks[newer] == .reviewed)
+        #expect(library.reviewHeads[newer.id] == newer.head)
+        try choose("Empty", on: newer)
+        #expect(!library.isReviewed(newer))
+        #expect(library.reviewHeads[newer.id] == newer.head)
+        let reopened = Remarks(store: store)
+        reopened.restoreReview(on: newer)
+        #expect(reopened[newer] == .empty)
+    }
+}
+
+@Test @MainActor func anOldCheckpointOnlyFillsAnUnmarkedPullAtTheSameRevision() async throws {
+    try await withStore { store in
+        let library = Library(backend: Fixture(reviewCheckpoint: "head-7"), store: store, folders: [])
+        let current = PullRequest.fixture(7)
+        let changed = PullRequest.fixture(8)
+        let marked = PullRequest.fixture(9, head: current.head)
+        library.mark(marked, as: .important)
+        for pull in [current, changed, marked] { await library.recall(pull) }
+        #expect(library.isReviewed(current))
+        #expect(!library.isReviewed(changed) && library.reviewHeads[changed.id] == current.head)
+        #expect(library.remarks[marked] == .important)
+        let row = Row.pull(.pull(7), current, project: nil, reviewed: current.head, face: .missing, remark: .reviewed)
+        #expect(row.remark == .reviewed && !row.details.contains { $0.symbol == "checkmark" })
     }
 }
 
 @Test @MainActor func theMenuNamesEveryRemarkAndChecksTheOneThatIsSet() async throws {
     try await withStore { store in
-        let remarks = Remarks(store: store)
+        let library = Library(backend: Fixture(), store: store, folders: [])
         @MainActor func menu() -> NSMenu {
             let menu = NSMenu()
-            menu.append(remarks, on: .fixture(7))
+            menu.append(library, on: .fixture(7))
             return menu
         }
         @MainActor func checked() -> [String] { menu().items.filter { $0.state == .on }.map(\.title) }
@@ -59,7 +101,7 @@ private func saved(_ store: UserDefaults) -> [String: String]? {
         #expect(items[0].isSectionHeader && checked() == ["Empty"])
         for (remark, item) in zip(Remark.allCases, items.dropFirst()).reversed() {
             _ = (item.target as? NSObject)?.perform(item.action)
-            #expect(remarks[.fixture(7)] == remark && checked() == [item.title])
+            #expect(library.remarks[.fixture(7)] == remark && checked() == [item.title])
         }
     }
 }
@@ -69,7 +111,7 @@ private func saved(_ store: UserDefaults) -> [String: String]? {
 @Test @MainActor func everyNameInTheMenuStandsBesideAPictureOfTheSameSize() async throws {
     try await withStore { store in
         let menu = NSMenu()
-        menu.append(Remarks(store: store), on: .fixture(7))
+        menu.append(Library(backend: Fixture(), store: store, folders: []), on: .fixture(7))
         var widths: Set<CGFloat> = []
         for item in menu.items.dropFirst() {
             let alone = NSMenu()
@@ -226,6 +268,20 @@ private let corner = NSRect(x: 304 - 18 - 20, y: 9, width: 20, height: 18)
         let item = try #require(menu.items.first { $0.title == "Important" })
         _ = (item.target as? NSObject)?.perform(item.action)
         try await reach(within: .seconds(10)) { list.rows.map(\.remark) == [.empty, .important] }
+        browser.pick(browser.entries[1], .one)
+        let shortcut = try #require(
+            NSEvent.keyEvent(
+                with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber,
+                context: nil, characters: "r", charactersIgnoringModifiers: "r", isARepeat: false, keyCode: 15))
+        #expect(browser.handle(shortcut))
+        try await reach { list.rows.map(\.remark) == [.empty, .reviewed] }
+        let refreshed = try #require(list.menu(for: click))
+        #expect(refreshed.items.contains { $0.title == "Reviewed" && $0.state == .on })
+        let empty = try #require(refreshed.items.first { $0.title == "Empty" })
+        _ = (empty.target as? NSObject)?.perform(empty.action)
+        let pull = try #require(browser.reading?.pull)
+        #expect(!browser.library.isReviewed(pull))
+        try await reach { list.rows.map(\.remark) == [.empty, .empty] }
         #expect(tops() == before)
     }
 }

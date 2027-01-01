@@ -201,7 +201,7 @@ private struct Entries: View {
             case .pull(let pr, _):
                 .pull(
                     subject, pr, project: browser.repo == nil ? library.title(of: subject.repo) : nil,
-                    reviewed: library.reviewed[pr.id], face: library.faces.face(of: pr.author, at: pr.avatarURL),
+                    reviewed: library.reviewHeads[pr.id], face: library.faces.face(of: pr.author, at: pr.avatarURL),
                     remark: library.remarks[pr])
             case .commit(let commit): .commit(subject.item, commit)
             case .worktree(let tree, _):
@@ -278,7 +278,7 @@ private struct EntryList: View {
         let browser = browser
         let library = library
         if let pr = subject.pull {
-            menu.append(library.remarks, on: pr)
+            menu.append(library, on: pr)
             menu.addItem(.separator())
         }
         if let url = subject.webURL {
@@ -321,9 +321,7 @@ private struct EntryList: View {
         // The number can go where there is little room. The reader names it too.
         details.append(Piece(text: "#\(pr.number)", color: Theme.faint, font: small, isOptional: true))
         details.append(Piece.time(pr.updated))
-        if reviewed == pr.head {
-            details.append(Piece(symbol: "checkmark", font: .systemFont(ofSize: 10, weight: .semibold)))
-        } else if reviewed != nil {
+        if let reviewed, reviewed != pr.head {
             details.append(
                 Piece(
                     text: "Updated", color: Theme.attention, font: small, substitute: "arrow.trianglehead.clockwise",

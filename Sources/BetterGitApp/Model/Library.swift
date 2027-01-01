@@ -51,7 +51,7 @@ final class Library {
     private(set) var candidates: [Candidate] = []
     private(set) var isSetUp: Bool
     private(set) var inbox: [Subject] = []
-    private(set) var reviewed: [String: String] = [:]
+    private(set) var reviewHeads: [String: String] = [:]
     private(set) var isDiscovering = false
     private(set) var isRefreshing = false
     private(set) var failure: String?
@@ -457,16 +457,20 @@ final class Library {
     // or saved ones were found.
     func knowsPulls(of repo: Repository) -> Bool { repo.slug.map { pulls[$0] != nil } ?? true }
 
-    func isReviewed(_ pr: PullRequest) -> Bool { reviewed[pr.id] == pr.head }
+    func isReviewed(_ pr: PullRequest) -> Bool { remarks[pr] == .reviewed }
 
-    func markReviewed(_ pr: PullRequest) {
-        reviewed[pr.id] = pr.head
+    func mark(_ pr: PullRequest, as remark: Remark) {
+        remarks.set(remark, on: pr)
+        guard remark == .reviewed, reviewHeads[pr.id] != pr.head else { return }
+        reviewHeads[pr.id] = pr.head
         Task { await backend.markReviewed(pr) }
     }
 
     func recall(_ pr: PullRequest) async {
-        guard reviewed[pr.id] == nil, let sha = await backend.reviewedSHA(pr) else { return }
-        if reviewed[pr.id] == nil { reviewed[pr.id] = sha }
+        guard reviewHeads[pr.id] == nil, let sha = await backend.reviewedSHA(pr) else { return }
+        guard reviewHeads[pr.id] == nil else { return }
+        reviewHeads[pr.id] = sha
+        if sha == pr.head { remarks.restoreReview(on: pr) }
     }
 
     // Clones of the same GitHub project share one set of pull requests.

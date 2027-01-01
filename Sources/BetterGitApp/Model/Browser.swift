@@ -892,11 +892,11 @@ final class Browser {
     var reviewBase: String? {
         guard let pr = reading?.pull else { return nil }
         let talk = book?.reading.pull?.id == pr.id ? book?.speaker?.discussion : nil
-        guard let sha = library.reviewed[pr.id] ?? talk?.lastReviewSHA, sha != pr.head else { return nil }
+        guard let sha = library.reviewHeads[pr.id] ?? talk?.lastReviewSHA, sha != pr.head else { return nil }
         return sha
     }
 
-    func markReviewed() { if let pr = reading?.pull { library.markReviewed(pr) } }
+    func markReviewed() { if let pr = reading?.pull { library.mark(pr, as: .reviewed) } }
 
     // The page on GitHub for what is on screen: the chapter being read, or the pull request around it.
     var webURL: URL? {

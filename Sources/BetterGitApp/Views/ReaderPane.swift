@@ -154,7 +154,8 @@ private struct ReaderHeader: View {
             if let pr = browser.reading?.pull {
                 let isReviewed = library.isReviewed(pr)
                 IconButton(
-                    title: isReviewed ? "Reviewed up to the latest commit" : "Mark as Reviewed (R)",
+                    title: isReviewed && library.reviewHeads[pr.id] == pr.head
+                        ? "Reviewed up to the latest commit" : "Mark as Reviewed (R)",
                     symbol: isReviewed ? "checkmark.circle.fill" : "checkmark.circle", isOn: isReviewed
                 ) {
                     browser.markReviewed()

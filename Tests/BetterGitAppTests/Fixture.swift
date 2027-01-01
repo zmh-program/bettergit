@@ -13,6 +13,7 @@ struct Fixture: Backend {
     var fetch: @Sendable (Repository) async throws -> [PullRequest] = { _ in [] }
     var compare: @Sendable (Comparison) async throws -> ChangeSet = { _ in .fixture([.fixture("example.swift")]) }
     var talk: Discussion?
+    var reviewCheckpoint: String?
     var converse: @Sendable (PullRequest) async throws -> Discussion = { _ in throw Failure() }
     var log: @Sendable (String) async throws -> [Commit] = { _ in [] }
     var heads: [Branch] = []
@@ -60,7 +61,7 @@ struct Fixture: Backend {
     func pull(_ repo: Repository, number: Int) async throws -> PullRequest { throw Failure() }
     func cachedDiscussion(_ pr: PullRequest) async -> Discussion? { talk }
     func discussion(_ pr: PullRequest) async throws -> Discussion { try await converse(pr) }
-    func reviewedSHA(_ pr: PullRequest) async -> String? { nil }
+    func reviewedSHA(_ pr: PullRequest) async -> String? { reviewCheckpoint }
     func markReviewed(_ pr: PullRequest) async {}
     func changes(_ repo: Repository, _ comparison: Comparison) async throws -> ChangeSet {
         try await compare(comparison)

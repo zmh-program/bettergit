@@ -2,7 +2,7 @@ import AppKit
 import BetterGitCore
 import Observation
 
-// What the reader makes of a pull request. It is a note to themselves, and nothing else follows from it.
+// A personal mark, never a review submitted to GitHub.
 enum Remark: String, CaseIterable {
     case empty, reviewed, doubted, important, later, skipped
 
@@ -56,24 +56,29 @@ enum Remark: String, CaseIterable {
         kept = store.dictionary(forKey: "remarks") as? [String: String] ?? [:]
     }
 
-    subscript(pr: PullRequest) -> Remark {
-        get { kept[pr.id].flatMap(Remark.init) ?? .empty }
-        set {
-            kept[pr.id] = newValue == .empty ? nil : newValue.rawValue
-            store.set(kept, forKey: "remarks")
-        }
+    subscript(pr: PullRequest) -> Remark { kept[pr.id].flatMap(Remark.init) ?? .empty }
+
+    func set(_ remark: Remark, on pr: PullRequest) {
+        // An explicit Empty must win over a checkpoint from before the two controls shared a mark.
+        guard kept[pr.id] != remark.rawValue else { return }
+        kept[pr.id] = remark.rawValue
+        store.set(kept, forKey: "remarks")
+    }
+
+    func restoreReview(on pr: PullRequest) {
+        if kept[pr.id] == nil { set(.reviewed, on: pr) }
     }
 }
 
 extension NSMenu {
     // Names every remark and checks the one the pull request has. What tells them apart is the picture, so it is there
     // even where menus leave pictures out.
-    @MainActor func append(_ remarks: Remarks, on pr: PullRequest) {
+    @MainActor func append(_ library: Library, on pr: PullRequest) {
         addItem(.sectionHeader(title: "Mark"))
         for remark in Remark.allCases {
-            let item = append(remark.title) { remarks[pr] = remark }
+            let item = append(remark.title) { library.mark(pr, as: remark) }
             item.image = remark.picture
-            item.state = remarks[pr] == remark ? .on : .off
+            item.state = library.remarks[pr] == remark ? .on : .off
             #if compiler(>=6.4)
                 if #available(macOS 27, *) { item.preferredImageVisibility = .visible }
             #endif
