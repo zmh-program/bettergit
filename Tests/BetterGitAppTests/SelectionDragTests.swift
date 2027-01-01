@@ -348,12 +348,22 @@ private final class Paper: NSView {
     override var isFlipped: Bool { true }
 }
 
-@Test @MainActor func keysGoThroughWhatIsReadInAScrollView() throws {
+// Something to read in a scroll view, with what takes the keys for it.
+@MainActor private func reading(height: CGFloat = 2000) -> (scroll: NSScrollView, keys: KeyScrolling.Probe) {
     let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 400, height: 300))
-    scroll.documentView = Paper(frame: NSRect(x: 0, y: 0, width: 400, height: 2000))
+    let paper = Paper(frame: NSRect(x: 0, y: 0, width: 400, height: height))
+    let keys = KeyScrolling.Probe(frame: paper.bounds)
+    paper.addSubview(keys)
+    scroll.documentView = paper
+    return (scroll, keys)
+}
+
+private func special(_ key: NSEvent.SpecialKey) -> String { String(Character(key.unicodeScalar)) }
+
+@Test @MainActor func keysGoThroughWhatIsReadInAScrollView() throws {
+    let (scroll, keys) = reading()
     var top: CGFloat { scroll.contentView.bounds.minY }
-    func special(_ key: NSEvent.SpecialKey) -> String { String(Character(key.unicodeScalar)) }
-    func read(_ characters: String) throws -> Bool { scroll.read(try key(characters)) }
+    func read(_ characters: String) throws -> Bool { keys.read(try key(characters)) }
     #expect(try read(special(.downArrow)))
     #expect(top == 66)
     #expect(try read(special(.upArrow)))
@@ -364,5 +374,138 @@ private final class Paper: NSView {
     #expect(try read(special(.home)))
     #expect(top == 0)
     let isRead = try read("j")
-    #expect(!isRead && top == 0)
+    #expect(!isRead && top == 0 && !keys.isGliding)
+}
+
+@Test @MainActor func pageOnItsWayGivesWayToTheNextKey() throws {
+    let (scroll, keys) = reading()
+    var top: CGFloat { scroll.contentView.bounds.minY }
+    func read(_ characters: String) throws { #expect(keys.read(try key(characters))) }
+    func glide(_ frames: Int) { for _ in 0..<frames { keys.glide(by: 1.0 / 120) } }
+    let page: CGFloat = 236
+
+    // A page turns as a glide and arrives.
+    try read(" ")
+    #expect(top == 0 && keys.isGliding)
+    glide(8)
+    #expect(top > 20 && top < page && keys.isGliding)
+    glide(240)
+    #expect(top == page && !keys.isGliding)
+
+    // A jump takes over from a page on its way, and the page does not come back.
+    try read(" ")
+    glide(8)
+    #expect(top > page + 20 && top < page * 2)
+    try read(special(.home))
+    #expect(top == 0 && !keys.isGliding)
+    glide(240)
+    #expect(top == 0)
+
+    // A step starts from where the page has come to.
+    try read(" ")
+    glide(8)
+    let reached = top
+    try read(special(.downArrow))
+    #expect(top == reached + 66 && !keys.isGliding)
+    glide(240)
+    #expect(top == reached + 66)
+
+    // Pages turned in a row add up, and a page back takes one of them away again.
+    try read(special(.home))
+    try read(" ")
+    glide(8)
+    try read(" ")
+    glide(8)
+    #expect(keys.isGliding)
+    glide(240)
+    #expect(top == page * 2 && !keys.isGliding)
+    try read(" ")
+    glide(8)
+    try read(special(.pageUp))
+    glide(240)
+    #expect(top == page * 2 && !keys.isGliding)
+}
+
+@Test @MainActor func pageOnItsWayEndsWhereSomethingElseTakesIt() throws {
+    let (scroll, keys) = reading()
+    var top: CGFloat { scroll.contentView.bounds.minY }
+    func glide(_ frames: Int) { for _ in 0..<frames { keys.glide(by: 1.0 / 120) } }
+    // A hand on the trackpad ends the glide where the hand leaves it.
+    #expect(keys.read(try key(" ")))
+    glide(8)
+    scroll.contentView.scroll(to: NSPoint(x: 0, y: 900))
+    glide(240)
+    #expect(top == 900 && !keys.isGliding)
+    // The next page starts from there, and stops at the end of what there is to read.
+    #expect(keys.read(try key(" ")))
+    glide(240)
+    #expect(top == 1136)
+    for _ in 0..<4 { #expect(keys.read(try key(" "))) }
+    glide(480)
+    #expect(top == 1700 && !keys.isGliding)
+    // Something short that is all in sight has nowhere to go.
+    let (short, still) = reading(height: 200)
+    #expect(still.read(try key(" ")))
+    for _ in 0..<60 { still.glide(by: 1.0 / 120) }
+    #expect(still.read(try key(special(.downArrow))))
+    #expect(short.contentView.bounds.minY == 0 && !still.isGliding)
+}
+
+@Test @MainActor func pressOnWhatIsReadCatchesAPageOnItsWay() throws {
+    let (scroll, keys) = reading()
+    // An event finds its window by number, which a window has once it is made and not only planned.
+    let window = NSWindow(contentRect: scroll.frame, styleMask: [.titled], backing: .buffered, defer: false)
+    window.contentView = scroll
+    var top: CGFloat { scroll.contentView.bounds.minY }
+    func glide(_ frames: Int) { for _ in 0..<frames { keys.glide(by: 1.0 / 120) } }
+    func press(y: CGFloat) throws -> NSEvent {
+        try #require(
+            NSEvent.mouseEvent(
+                with: .leftMouseDown, location: NSPoint(x: 200, y: y), modifierFlags: [], timestamp: 0,
+                windowNumber: window.windowNumber, context: nil, eventNumber: 1, clickCount: 1, pressure: 1))
+    }
+    func catches(y: CGFloat) throws -> Bool { keys.catches(try press(y: y)) }
+    // With nothing on its way a press is only a press.
+    let isIdle = try !catches(y: 150)
+    #expect(isIdle)
+    // A press beside what is read leaves the page on its way.
+    #expect(keys.read(try key(" ")))
+    glide(8)
+    let isBeside = try !catches(y: 310)
+    #expect(isBeside && keys.isGliding)
+    // A press on it stops the page where it is, and is nothing but the catch while much of the way is left.
+    let reached = top
+    let isCatch = try catches(y: 150)
+    #expect(isCatch && !keys.isGliding)
+    glide(240)
+    #expect(top == reached)
+    // A page that has all but arrived stops as well, and the press goes to what is under it.
+    #expect(keys.read(try key(" ")))
+    while keys.isGliding, reached + 236 - top > 4 { glide(1) }
+    let near = top
+    #expect(keys.isGliding)
+    let isPress = try !catches(y: 150)
+    #expect(isPress && !keys.isGliding)
+    glide(240)
+    #expect(top == near)
+}
+
+@Test @MainActor func pageLeftForTheStartUnderATitleBarDoesNotComeBack() throws {
+    let (scroll, keys) = reading()
+    scroll.automaticallyAdjustsContentInsets = false
+    scroll.contentInsets = NSEdgeInsets(top: 52, left: 0, bottom: 0, right: 0)
+    var top: CGFloat { scroll.contentView.bounds.minY }
+    func glide(_ frames: Int) { for _ in 0..<frames { keys.glide(by: 1.0 / 120) } }
+    #expect(keys.read(try key(special(.home))))
+    #expect(top == -52)
+    #expect(keys.read(try key(" ")))
+    glide(7)
+    #expect(top > 0 && keys.isGliding)
+    #expect(keys.read(try key(special(.home))))
+    #expect(top == -52 && !keys.isGliding)
+    glide(42)
+    #expect(top == -52)
+    #expect(keys.read(try key(" ")))
+    glide(240)
+    #expect(top == 184 && !keys.isGliding)
 }

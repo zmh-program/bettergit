@@ -56,8 +56,6 @@ final class Canvas: NSView {
     var viewed: Viewed?
     private var glide: Spring?
     private var glided: CGFloat = 0
-    // How little of a glide is left when it counts as having arrived.
-    private static let arrival: CGFloat = 8
     var pressMonitor: Any?
     // The place a glide ends at, which stays the same one while the code around it grows.
     private var goal = Position()
@@ -542,7 +540,7 @@ final class Canvas: NSView {
     @discardableResult func catchGlide() -> Bool {
         guard let spring = glide else { return false }
         scroll(toY: visible.minY)
-        return abs(spring.target - spring.value) > Self.arrival
+        return abs(spring.target - spring.value) > Motion.arrival
     }
 
     // A press on anything that stands in the code catches it as well: the buttons of a header, a comment, a note.
@@ -554,9 +552,8 @@ final class Canvas: NSView {
         guard window != nil else { return }
         pressMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]) {
             [weak self] event in
-            guard let self, isGliding, let window, event.window === window, let content = window.contentView,
-                let target = content.hitTest(
-                    content.superview?.convert(event.locationInWindow, from: nil) ?? event.locationInWindow),
+            guard let self, isGliding, let window, event.window === window,
+                let target = window.contentView?.superview?.hitTest(event.locationInWindow),
                 target !== self, !(target is FileHeader), target.isDescendant(of: self), catchGlide()
             else { return event }
             return nil
