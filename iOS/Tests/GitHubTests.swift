@@ -63,12 +63,12 @@ import Testing
         let previous = try await Edition(pull: pull, changes: prior.files(id), comments: prior.comments(id))
         let cache = try JSONDecoder().decode(Edition.self, from: JSONEncoder().encode(previous))
         let reader = Reading(service: client("refresh"), disk: DiskStore(), scope: "test")
-        let updated = try await reader.fetch(id, previous: cache, metadata: pull)
+        let updated = try #require(try await reader.fetch(id, previous: cache, isForced: true))
         #expect(updated.comments.items.map(\.body) == ["New", "Review"])
         #expect(updated.comments.warnings.count == 2)
 
         let partial = Reading(service: client("missing-page"), disk: DiskStore(), scope: "test")
-        let retried = try await partial.fetch(id, previous: cache, metadata: pull)
+        let retried = try #require(try await partial.fetch(id, previous: cache, isForced: true))
         #expect(retried.comments.items.map(\.body) == ["Changed", "Reply", "Old", "Whole file"])
         #expect(retried.comments.warnings.count == 2)
     }

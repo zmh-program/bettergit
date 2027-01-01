@@ -163,21 +163,33 @@ struct Phrase: View {
 private struct Picture: View {
     let media: Media
     let image: UIImage?
+    @Environment(Stage.self) private var stage
+    @Environment(\.openURL) private var openURL
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
         let size = media.size(image) ?? CGSize(width: 1, height: 1)
         let share = min(420 / size.height, 1)
-        Link(destination: media.link ?? media.url) {
+        Button {
+            // One that leads nowhere is there to be looked at.
+            if let link = media.link { openURL(link) } else { stage.sheet = .picture(media) }
+        } label: {
             ZStack {
-                if let image { Image(uiImage: image).resizable() } else { Color.primary.opacity(0.05) }
+                if let image {
+                    Image(uiImage: image).resizable().transition(.opacity)
+                } else {
+                    Color.primary.opacity(0.05)
+                }
             }
             .aspectRatio(size, contentMode: .fit)
             .clipShape(shape)
             .overlay { shape.strokeBorder(Color.hairline) }
             .frame(maxWidth: size.width * share, maxHeight: size.height * share, alignment: .leading)
+            .contentShape(.rect)
         }
+        .buttonStyle(Pressable())
         .accessibilityLabel(media.name)
+        .accessibilityAddTraits(.isImage)
     }
 }
 

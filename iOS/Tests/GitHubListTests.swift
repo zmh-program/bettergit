@@ -19,11 +19,14 @@ import Testing
         #expect(requested.id == PullID(project: Project("team/app1")!, number: 1))
         #expect(requested.checks == .failing && requested.decision == .changesRequested)
         #expect(requested.commentCount == 5 && requested.additions == 822 && requested.head == "head")
-        #expect(requested.author == "sam")
+        #expect(requested.author == "sam" && requested.commitCount == 4)
+        // The last one who said something comes last. Somebody took a review back, and somebody else is gone.
+        #expect(requested.reviewers?.map(\.name) == ["ghost", "jo", "mia"])
+        #expect(requested.reviewers?.map(\.verdict) == [.approved, .approved, .changesRequested])
         // The token may not read the checks of this one, and its author is gone.
         let authored = try #require(feed.authored?.first)
         #expect(authored.checks == nil && authored.decision == nil && authored.author == "ghost")
-        #expect(authored.state == .draft)
+        #expect(authored.state == .draft && authored.reviewers == nil && authored.commitCount == nil)
         // A row that cannot be read leaves the others.
         #expect(feed.projects?.map(\.id.number) == [3, 4])
         #expect(feed.closedProjects?.map(\.state) == [.merged, .closed])
@@ -59,16 +62,16 @@ import Testing
     @Test func aProjectIsReadPageByPage() async throws {
         let project = Project("team/app1")!
         let api = client()
-        let first = try await api.pulls(project, .merged, after: nil)
+        let first = try await api.pulls(project, .past, after: nil)
         #expect(first.items.map(\.id.number) == [1] && first.next == "Y3Vyc29y")
-        let last = try await api.pulls(project, .merged, after: first.next)
+        let last = try await api.pulls(project, .past, after: first.next)
         #expect(last.items.map(\.id.number) == [2] && last.next == nil)
         await #expect(throws: ReaderError.offline) {
-            try await client("offline").pulls(project, .all, after: nil)
+            try await client("offline").pulls(project, .open, after: nil)
         }
         // GraphQL gave up on it, and the plain list answers.
-        let plain = try await client("slow").pulls(project, .closed, after: nil)
-        #expect(plain.items.map(\.state) == [.closed] && plain.next == nil)
+        let plain = try await client("slow").pulls(project, .past, after: nil)
+        #expect(plain.items.map(\.state) == [.closed, .merged] && plain.next == nil)
     }
 
     @Test func repositoriesAndTheirSearch() async throws {
@@ -242,7 +245,7 @@ import Testing
                         + #""errors":[{"message":"Something went wrong"}]}"#)
             }
             if let states = sent.states {
-                guard states == ["MERGED"] else { return finish("", status: 418) }
+                guard states == ["MERGED", "CLOSED"] else { return finish("", status: 418) }
                 let isFirst = sent.after == nil
                 return finish(
                     """
@@ -271,7 +274,12 @@ import Testing
                 1, "team/app1",
                 """
                 "author":{"login":"sam"},"statusCheckRollup":{"state":"FAILURE"},"additions":822,"deletions":243,
-                "reviewDecision":"CHANGES_REQUESTED","totalCommentsCount":5
+                "reviewDecision":"CHANGES_REQUESTED","totalCommentsCount":5,"commits":{"totalCount":4},
+                "latestOpinionatedReviews":{"nodes":[
+                {"state":"CHANGES_REQUESTED","submittedAt":"2026-12-02T12:00:00Z","author":{"login":"mia"}},
+                {"state":"APPROVED","submittedAt":"2026-12-01T12:00:00Z","author":{"login":"jo"}},
+                {"state":"DISMISSED","submittedAt":"2026-12-01T12:00:00Z","author":{"login":"ann"}},
+                {"state":"APPROVED","author":null},{"state":7}]}
                 """)
             let bare = row(2, "team/app2", #""isDraft":true,"author":null,"statusCheckRollup":null"#)
             finish(

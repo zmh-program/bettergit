@@ -67,7 +67,7 @@ final class RepositoriesModel {
     }
 }
 
-// Finds what is typed, first in what this phone knows and then on GitHub.
+// Finds what is typed, first in what this phone knows and then on GitHub. Inside a project that includes its files.
 @MainActor @Observable
 final class SearchModel {
     enum Scope {
@@ -86,6 +86,11 @@ final class SearchModel {
     // In the order they were found. Opening one changes what it says and not where it stands.
     private var rows: [Pull] = []
     private var foundRepositories: [Repository] = []
+    private var foundPeople: [Person] = []
+    private(set) var files: [Tree.File] = []
+    // Places in the code, which GitHub only searches for an account. Those that declare the word are kept apart.
+    private(set) var findings: [Finding] = []
+    private(set) var definitions: [Finding] = []
 
     @ObservationIgnored private var foundPulls: [Pull] = []
     @ObservationIgnored private let scope: Scope
@@ -93,12 +98,20 @@ final class SearchModel {
     @ObservationIgnored private let library: RepositoriesModel
     @ObservationIgnored private let delay: Duration
     @ObservationIgnored private let loader: Loader
+    // Another branch has other files.
+    @ObservationIgnored var tree: TreeModel? { didSet { if tree !== oldValue { follow() } } }
+    @ObservationIgnored private var lookup: Task<Void, Never>?
+    // A page that was opened on top came before the answer.
+    @ObservationIgnored private var isCut = false
 
     init(
-        _ scope: Scope, in pocket: Pocket, library: RepositoriesModel, delay: Duration = .milliseconds(250)
+        _ scope: Scope, in pocket: Pocket, library: RepositoriesModel, tree: TreeModel? = nil,
+        delay: Duration = .milliseconds(250)
     ) {
         (self.scope, self.pocket, self.library, self.delay) = (scope, pocket, library, delay)
+        self.tree = tree
         loader = Loader(pocket)
+        follow()
     }
 
     var words: String { text.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -134,20 +147,68 @@ final class SearchModel {
         return (local + foundRepositories).filter { seen.insert($0.id).inserted }
     }
 
-    func stop() { loader.stop() }
+    // Who wrote what is known here comes first, and then whoever GitHub finds.
+    var people: [Person] {
+        guard case .everything = scope, !words.isEmpty, link?.pull == nil else { return [] }
+        var seen = Set<String>()
+        let known = pocket.knownPulls.filter { $0.author.localizedCaseInsensitiveContains(words) }
+            .sorted { $0.updated > $1.updated }
+            .map { Person(login: $0.author, avatar: $0.avatar) }
+        return (known + foundPeople).filter { Person.isKnown($0.login) && seen.insert($0.id).inserted }
+    }
+
+    func stop() {
+        isCut = isSearching
+        loader.stop()
+    }
+
+    func resume() { if isCut { change() } }
 
     func retry() { change() }
 
+    // The files can come after the words, and others with a new commit.
+    private func follow() {
+        guard let tree else { return }
+        withObservationTracking {
+            _ = tree.tree?.sha
+        } onChange: { [weak self, weak tree] in
+            Task { @MainActor in if let self, let tree, self.tree === tree { self.follow() } }
+        }
+        lookUp(words)
+    }
+
+    // The files are all here, so they are found while somebody types.
+    private func lookUp(_ words: String) {
+        lookup?.cancel()
+        guard let tree else { return }
+        guard !words.isEmpty else {
+            files = []
+            return
+        }
+        // A line can be given along, as in Reader.swift:120.
+        let text = words.replacing(/:\d+$/, with: "")
+        lookup = Task {
+            let found = await tree.find(text)
+            if !Task.isCancelled { files = found }
+        }
+    }
+
+    var line: Int? { words.firstMatch(of: /:(\d+)$/).flatMap { Int($0.1) } }
+
     private func change() {
         loader.reset()
+        isCut = false
         let words = words
         link = try? ReviewLink(address(words))
         // What GitHub found before stays as far as it still fits, so the list does not blink with every letter.
         foundPulls.removeAll { !fits($0) }
         foundRepositories.removeAll { !$0.matches(words) }
+        foundPeople.removeAll { !$0.login.localizedCaseInsensitiveContains(words) }
+        (findings, definitions) = ([], [])
+        lookUp(words)
         // An address leads to one place. There is nothing else to find with it.
         let isAddress = words.contains("://") || words.lowercased().hasPrefix("github.com/") || link?.pull != nil
-        if words.isEmpty || isAddress { (foundPulls, foundRepositories) = ([], []) }
+        if words.isEmpty || isAddress { (foundPulls, foundRepositories, foundPeople) = ([], [], []) }
         arrange()
         guard !words.isEmpty, !isAddress else { return }
         loader.begin(hasContent: false) { [self, scope, delay] turn in
@@ -155,6 +216,7 @@ final class SearchModel {
             try loader.check(turn)
             let service = turn.reader.service
             let projects = pocket.pinned + pocket.visited.filter { !pocket.isPinned($0) }
+            let isSignedIn = pocket.account != nil
             // Each answer is shown when it comes, and one that fails does not hold back the other.
             var failure: (any Error)?
             await withTaskGroup(of: Result<Findings, any Error>.self) { group in
@@ -171,6 +233,17 @@ final class SearchModel {
                             }
                             return .pulls(try await service.pulls(matching: words, in: projects))
                         }
+                    }
+                }
+                // A guest may only search a few times a minute, which goes to what is more likely meant.
+                if isSignedIn, case .everything = scope, words.count > 1 {
+                    group.addTask {
+                        await Self.result { .people(try await service.people(matching: words)) }
+                    }
+                }
+                if isSignedIn, case .project(let project) = scope, words.count > 2 {
+                    group.addTask {
+                        await Self.result { .code(try await service.code(matching: words, in: project)) }
                     }
                 }
                 for await result in group {
@@ -195,6 +268,8 @@ final class SearchModel {
     private enum Findings: Sendable {
         case pulls([Pull])
         case repositories([Repository])
+        case people([Person])
+        case code([Finding])
     }
 
     private nonisolated static func result(
@@ -212,6 +287,11 @@ final class SearchModel {
             pocket.meet(pulls.filter { pocket.pull($0.id) != nil })
             arrange()
         case .repositories(let repositories): foundRepositories = repositories
+        case .people(let people): foundPeople = people
+        case .code(let found):
+            let name = words
+            definitions = found.filter { $0.declares(name) }
+            self.findings = found.filter { !$0.declares(name) }
         }
     }
 }

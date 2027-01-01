@@ -10,7 +10,7 @@ private let first = PullID(project: repo, number: 1)
         try await exercise { phone in
             let pocket = phone.launch()
             let list = ProjectModel(repo, in: pocket)
-            await list.refresh()
+            await list.refreshAll()
             #expect(list.pulls.count == 2)
             let reader = ReviewModel(first, in: pocket)
             try await reader.settle()
@@ -22,7 +22,7 @@ private let first = PullID(project: repo, number: 1)
             await phone.api.configure(fail: true)
             let relaunched = phone.launch()
             let restoredList = ProjectModel(repo, in: relaunched)
-            await restoredList.refresh()
+            await restoredList.refreshAll()
             #expect(restoredList.pulls.count == 2)
             let restored = ReviewModel(first, in: relaunched)
             try await restored.settle()
@@ -38,15 +38,16 @@ private let first = PullID(project: repo, number: 1)
 
     @Test func aReaderThatWasLeftTakesNoLateResponse() async throws {
         try await exercise { phone in
-            await phone.api.configure(delay: true)
+            await phone.api.hold(.pull)
             let pocket = phone.launch()
             let left = ReviewModel(first, in: pocket)
             left.start()
-            try await Task.sleep(for: .milliseconds(25))
+            while await phone.api.requests == 0 { try await Task.sleep(for: .milliseconds(5)) }
             left.stop()
             let next = ReviewModel(example(2, in: secondRepo).id, in: pocket)
             try await next.settle()
-            try await Task.sleep(for: .milliseconds(420))
+            await phone.api.letGo()
+            try await Task.sleep(for: .milliseconds(50))
             #expect(next.review?.pull.id == example(2, in: secondRepo).id)
             #expect(left.review == nil && !left.isLoading)
         }
@@ -54,13 +55,16 @@ private let first = PullID(project: repo, number: 1)
 
     @Test func twoReadersKeepTheirOwnReview() async throws {
         try await exercise { phone in
-            await phone.api.configure(delay: true)
+            await phone.api.hold(.pull)
             let pocket = phone.launch()
             let one = ReviewModel(first, in: pocket)
             let other = ReviewModel(example(2, in: secondRepo).id, in: pocket)
             one.start()
             other.start()
-            try await until { !one.isLoading && !other.isLoading }
+            try await until { !other.isLoading }
+            #expect(one.isLoading)
+            await phone.api.letGo()
+            try await until { !one.isLoading }
             #expect(one.review?.pull.id == first)
             #expect(other.review?.pull.id.project == secondRepo)
         }
@@ -85,10 +89,13 @@ private let first = PullID(project: repo, number: 1)
         try await exercise { phone in
             let reader = ReviewModel(first, in: phone.launch())
             try await reader.settle()
-            await phone.api.configure("changed", delay: true)
+            await phone.api.configure("changed")
+            await phone.api.hold(.pull)
+            let count = await phone.api.requests
             let refresh = Task { await reader.refresh() }
-            try await Task.sleep(for: .milliseconds(80))
+            while await phone.api.requests == count { try await Task.sleep(for: .milliseconds(5)) }
             #expect(reader.review?.pull.head == "a")
+            await phone.api.letGo()
             await refresh.value
             #expect(reader.review?.pull.head == "changed")
             await phone.api.configure("next", drift: true)
@@ -100,12 +107,13 @@ private let first = PullID(project: repo, number: 1)
 
     @Test func aSlowDiscussionDoesNotHoldBackTheCode() async throws {
         try await exercise { phone in
-            await phone.api.delayComments()
+            await phone.api.hold(.comments)
             let reader = ReviewModel(first, in: phone.launch())
             reader.start()
             try await until { reader.review != nil }
             #expect(reader.isLoading)
             #expect(reader.review?.files.first?.comments.isEmpty == true)
+            await phone.api.letGo()
             try await until { !reader.isLoading }
             #expect(reader.review?.files.first?.comments.count == 1)
         }
@@ -132,32 +140,33 @@ private let first = PullID(project: repo, number: 1)
         try await exercise { phone in
             let pocket = phone.launch()
             let list = ProjectModel(repo, in: pocket)
-            await list.refresh()
+            await list.refreshAll()
             #expect(list.pulls.map(\.id.number) == [1, 2])
             try await ReviewModel(PullID(project: repo, number: 150), in: pocket).settle()
 
             await phone.api.configure(fail: true)
             let relaunched = phone.launch()
             let offline = ProjectModel(repo, in: relaunched)
-            await offline.refresh()
+            await offline.refreshAll()
             #expect(offline.pulls.map(\.id.number) == [150, 1, 2])
             let saved = ReviewModel(try #require(offline.pulls.first).id, in: relaunched)
             try await saved.settle()
             #expect(saved.review?.pull.id.number == 150)
             await phone.api.configure()
-            await offline.refresh()
+            await offline.refreshAll()
             #expect(offline.pulls.map(\.id.number) == [1, 2])
         }
     }
 
     @Test func visibleCodeSurvivesLeavingBeforeTheDiscussionHasArrived() async throws {
         try await exercise { phone in
-            await phone.api.delayComments()
+            await phone.api.hold(.comments)
             let reader = ReviewModel(first, in: phone.launch())
             reader.start()
             try await until { reader.review != nil }
             #expect(reader.isLoading)
             reader.stop()
+            await phone.api.letGo()
             await phone.api.configure(fail: true)
             let relaunched = phone.launch()
             let restored = ReviewModel(first, in: relaunched)
@@ -182,7 +191,7 @@ private let first = PullID(project: repo, number: 1)
             #expect(list.error == "Locked")
             #expect(await phone.api.listRequests.isEmpty)
             phone.keyring.setLocked(false)
-            await list.refresh()
+            await list.refreshAll()
             #expect(list.pulls.count == 2 && list.error == nil)
         }
     }
@@ -192,13 +201,13 @@ private let first = PullID(project: repo, number: 1)
     @Test func aProjectIsThereAtOnceWhenItIsOpenedAgain() async throws {
         try await exercise { phone in
             let pocket = phone.launch()
-            await ProjectModel(repo, in: pocket).refresh()
+            await ProjectModel(repo, in: pocket).refreshAll()
             #expect(ProjectModel(repo, in: pocket).pulls.count == 2)
 
             pocket.pin(repo)
             await phone.api.configure(fail: true)
             let relaunched = phone.launch()
-            try await until { relaunched.list(Reading.listKey(repo)) != nil }
+            try await until { relaunched.list(Reading.listKey(repo, .past)) != nil }
             #expect(ProjectModel(repo, in: relaunched).pulls.count == 2)
         }
     }
@@ -208,38 +217,95 @@ private let first = PullID(project: repo, number: 1)
             let pages = PagedService()
             let model = ProjectModel(repo, in: phone.launch(pages))
             await model.refresh()
-            #expect(model.pulls.map(\.id.number) == [9, 8, 7] && model.canLoadMore)
-            model.loadMore()
+            #expect(model.pulls.map(\.id.number) == [9, 8, 7] && model.canLoadMore(.open))
+            model.loadMore(.open)
             try await until { !model.isLoading }
             #expect(model.pulls.map(\.id.number) == [9, 8, 7, 6, 5, 4])
             await pages.update(5)
             await model.refresh()
             #expect(model.pulls.map(\.id.number) == [5, 9, 8, 7, 6, 4])
-            model.loadMore()
+            model.loadMore(.open)
             try await until { !model.isLoading }
-            #expect(model.pulls.map(\.id.number) == [5, 9, 8, 7, 6, 4, 3, 2, 1] && !model.canLoadMore)
+            #expect(model.pulls.map(\.id.number) == [5, 9, 8, 7, 6, 4, 3, 2, 1] && !model.canLoadMore(.open))
             // So much is new that the two no longer meet, so the list begins again.
             for number in 11...13 { await pages.update(number) }
-            model.show(.open)
-            model.show(.all)
             await model.refresh()
-            #expect(model.pulls.map(\.id.number) == [13, 12, 11] && model.canLoadMore)
+            #expect(model.pulls.map(\.id.number) == [13, 12, 11] && model.canLoadMore(.open))
         }
     }
 
-    @Test func aFilterIsRememberedAndNeverBlanksTheList() async throws {
+    // Most of the time somebody looks for what is open, so the others wait until they are in sight.
+    @Test func whatIsDoneIsOnlyAskedForWhenItIsInSight() async throws {
         try await exercise { phone in
+            let model = ProjectModel(repo, in: phone.launch())
+            model.start()
+            await model.refresh()
+            #expect(model.pulls.map(\.id.number) == [1] && model.hasAnswered(.open) && !model.hasAnswered(.past))
+            let count = await phone.api.listRequests.count
+            await model.refreshAll()
+            #expect(model.pulls(.open).map(\.id.number) == [1] && model.pulls(.past).map(\.id.number) == [2])
+            #expect(await phone.api.listRequests.count > count && model.hasAnswered(.past))
+        }
+    }
+
+    // An earlier version kept all of them in one list, which is still there when the phone is offline after an update.
+    @Test func whatOtherListsToldIsThereUntilItsOwnHasCome() async throws {
+        try await exercise { phone in
+            let held = HeldService()
+            let pocket = phone.launch(held)
+            _ = await pocket.ready()
+            pocket.meet([
+                example(23), example(40, updated: 2_000_000), example(41, in: secondRepo), example(42, state: .merged),
+            ])
+            let model = ProjectModel(repo, in: pocket)
+            #expect(model.pulls(.open).map(\.id.number) == [40, 23] && model.pulls(.past).map(\.id.number) == [42])
+            model.start()
+            try await until { model.isLoading }
+            #expect(!model.hasAnswered(.open) && model.pulls(.open).count == 2)
+            await held.release()
+            await model.refresh()
+            #expect(model.hasAnswered(.open) && model.pulls(.open).map(\.id.number) == [23])
+        }
+    }
+
+    // A finger that only rests on a project asks GitHub for nothing.
+    @Test func aProjectIsReadyBeforeItIsOpened() async throws {
+        try await exercise { phone in
+            let first = phone.launch()
+            await ProjectModel(repo, in: first).refreshAll()
+            first.forget(repo)
+            let asked = await phone.api.listRequests.count
+            let pocket = phone.launch()
+            _ = await pocket.ready()
+            let model = ProjectModel(repo, in: pocket)
+            #expect(model.pulls.isEmpty)
+            model.warm()
+            try await until { model.pulls.count == 2 && !model.isLoading }
+            #expect(!model.hasAnswered(.open) && pocket.visited.isEmpty)
+            #expect(await phone.api.listRequests.count == asked)
+
+            // What another list told since then is not lost to what was saved before.
+            let third = phone.launch()
+            _ = await third.ready()
+            third.meet([example(9, updated: 3_000_000)])
+            await phone.api.configure(fail: true)
+            let offline = ProjectModel(repo, in: third)
+            await offline.refresh()
+            #expect(offline.pulls(.open).map(\.id.number) == [9, 1] && third.offline)
+        }
+    }
+
+    @Test func theListOfAnEarlierVersionIsReadOnce() async throws {
+        try await exercise { phone in
+            let old = [example(5), example(4, state: .merged), example(3, state: .draft), example(2, state: .closed)]
+            try await DiskStore(root: phone.root).save(old, key: "pulls/\(repo.id)", scope: Pocket.guest)
+            phone.defaults.set([repo.slug], forKey: "pinned.\(Pocket.guest)")
+            await phone.api.configure(fail: true)
             let pocket = phone.launch()
             let model = ProjectModel(repo, in: pocket)
-            await model.refresh()
-            model.show(.merged)
-            #expect(model.pulls.map(\.id.number) == [2])
-            await model.refresh()
-            #expect(model.pulls.map(\.id.number) == [2])
-            let relaunched = phone.launch()
-            #expect(await relaunched.ready())
-            #expect(ProjectModel(repo, in: relaunched).filter == .merged)
-            #expect(ProjectModel(secondRepo, in: relaunched).filter == .all)
+            await model.refreshAll()
+            #expect(model.pulls(.open).map(\.id.number) == [5, 3] && model.pulls(.past).map(\.id.number) == [4, 2])
+            #expect(ProjectModel(repo, in: pocket).pulls.count == 4)
         }
     }
 
@@ -250,17 +316,15 @@ private let first = PullID(project: repo, number: 1)
             pocket.pin(repo)
             await phone.api.answer(Feed(requested: [], authored: [], projects: [example(3), example(1)]))
             await inbox.refresh()
-            list.show(.open)
-            try await until { !list.isLoading }
+            await list.refresh()
             #expect(list.pulls.map(\.id.number) == [1])
 
             // It was merged while it was read. No row moves for it, and it no longer belongs to the open ones.
             pocket.noteOpened(example(1, state: .merged, updated: 2_000_000))
             #expect(inbox.sections.first?.pulls.map(\.id.number) == [3, 1])
             #expect(inbox.sections.first?.pulls.map(\.state) == [.open, .merged])
-            #expect(list.pulls.isEmpty)
-            list.show(.all)
-            #expect(list.pulls.map(\.state) == [.merged])
+            #expect(list.pulls(.open).isEmpty)
+            #expect(list.pulls(.past).map(\.state) == [.merged])
         }
     }
 
@@ -305,7 +369,7 @@ private let first = PullID(project: repo, number: 1)
 
     // What is shown and what the next start finds are the same.
     private func settle(_ pocket: Pocket, on phone: Phone, as expected: [Int]) async throws {
-        let limit = ContinuousClock.now + .seconds(3)
+        let limit = ContinuousClock.now + patience
         while .now < limit {
             if numbers(pocket.recentPulls) == expected, await saved(on: phone) == expected { break }
             try await Task.sleep(for: .milliseconds(5))
@@ -394,7 +458,7 @@ private let first = PullID(project: repo, number: 1)
     @Test func onlyTheLastTextIsAskedForAndLocalMatchesComeFirst() async throws {
         try await exercise { phone in
             let pocket = phone.launch()
-            await ProjectModel(repo, in: pocket).refresh()
+            await ProjectModel(repo, in: pocket).refreshAll()
             let search = SearchModel(
                 .everything, in: pocket, library: RepositoriesModel(pocket), delay: .milliseconds(30))
             for text in ["s", "sa", "sam", "samp"] { search.text = text }
@@ -427,8 +491,8 @@ private let first = PullID(project: repo, number: 1)
     @Test func insideAProjectOnlyItsOwnAreFound() async throws {
         try await exercise { phone in
             let pocket = phone.launch()
-            await ProjectModel(repo, in: pocket).refresh()
-            await ProjectModel(secondRepo, in: pocket).refresh()
+            await ProjectModel(repo, in: pocket).refreshAll()
+            await ProjectModel(secondRepo, in: pocket).refreshAll()
             let search = SearchModel(.project(repo), in: pocket, library: RepositoriesModel(pocket), delay: .zero)
             search.text = "change"
             #expect(search.pulls.map(\.id.project) == [repo, repo] && search.repositories.isEmpty)
@@ -438,6 +502,28 @@ private let first = PullID(project: repo, number: 1)
             search.text = "#2"
             #expect(search.link?.pull == PullID(project: repo, number: 2) && !search.isSearching)
             #expect(search.pulls.map(\.id.number) == [2])
+        }
+    }
+
+    // A page that is opened from the results lies on top of them, which ends what was still to come.
+    @Test func aSearchThatWasLeftGoesOnWhenItIsSeenAgain() async throws {
+        try await exercise { phone in
+            let held = HeldService()
+            let pocket = phone.launch(held)
+            let search = SearchModel(.everything, in: pocket, library: RepositoriesModel(pocket), delay: .zero)
+            search.text = "change"
+            #expect(search.isSearching)
+            search.stop()
+            #expect(!search.isSearching && search.pulls.isEmpty)
+            search.resume()
+            #expect(search.isSearching)
+            await held.release()
+            try await until { !search.isSearching }
+            #expect(search.pulls.map(\.id.number) == [22])
+            // One that came to its end is not asked again.
+            search.stop()
+            search.resume()
+            #expect(!search.isSearching && search.pulls.map(\.id.number) == [22])
         }
     }
 

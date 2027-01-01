@@ -1,107 +1,129 @@
 import SwiftUI
 
+// Every project that can be read, in the order it is likely to be wanted.
 struct ProjectsScreen: View {
     @Environment(Pocket.self) private var pocket
     @Environment(Stage.self) private var stage
     @Environment(InboxModel.self) private var inbox
     @Environment(RepositoriesModel.self) private var library
+    @State private var search: SearchModel
+    @State private var isSearching = false
     @State private var mode = EditMode.inactive
 
-    private static let portion = 10
+    init(_ pocket: Pocket, _ library: RepositoriesModel) {
+        _search = State(initialValue: SearchModel(.repositories, in: pocket, library: library))
+    }
 
     var body: some View {
+        list
+            .searches(search, isPresented: $isSearching, prompt: "Search Repositories") {
+                if search.words.isEmpty { Hint() } else { SearchResults(search: search) }
+            }
+            .navigationTitle("Projects")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                if !isSearching {
+                    if pocket.pinned.count > 1 {
+                        ToolbarItem(placement: .topBarTrailing) {
+                            EditButton().tint(mode.isEditing ? Color.filled : nil)
+                        }
+                    }
+                    ToolbarSpacer(.flexible, placement: .bottomBar)
+                    ToolbarItem(placement: .bottomBar) { SearchButton(isPresented: $isSearching) }
+                }
+            }
+            .environment(\.editMode, $mode)
+            // The button that ends it goes along with the last pins.
+            .onChange(of: pocket.pinned.count > 1) { _, isLong in if !isLong { withAnimation { mode = .inactive } } }
+            .task { library.loadAll() }
+            .onChange(of: pocket.reconnections) { library.loadAll() }
+            .onAppear {
+                if stage.wantsSearch { isSearching = true }
+                stage.wantsSearch = false
+            }
+    }
+
+    private var list: some View {
         let unread = Set(inbox.unread.map(\.id.project))
         let recent = pocket.visited.filter { !pocket.isPinned($0) }
         let known = Set(pocket.pinned + recent)
         let own = library.repositories.filter { !known.contains($0.project) }
-        List {
+        return List {
             if !pocket.pinned.isEmpty {
                 Section {
                     ForEach(pocket.pinned) { project in
                         ProjectLink(project: project, isUnread: unread.contains(project))
-                            .swipeActions { PinButton(project: project).tint(.orange) }
                     }
                     .onMove { pocket.movePinned(from: $0, to: $1) }
-                    .onDelete { offsets in
-                        for project in offsets.map({ pocket.pinned[$0] }) { pocket.unpin(project) }
-                    }
+                    .deleteDisabled(true)
                 } header: {
-                    WholePoints { Text("Pinned") }
+                    SectionTitle(title: "Pinned").pinned()
                 }
             }
             if !recent.isEmpty {
                 Section {
                     ForEach(recent) { project in
-                        ProjectLink(project: project, isUnread: unread.contains(project))
-                            .swipeActions(edge: .leading) { PinButton(project: project).tint(.orange) }
-                            .swipeActions(edge: .trailing) {
-                                Button("Remove", systemImage: "trash", role: .destructive) {
-                                    withAnimation { pocket.forget(project) }
-                                }
-                            }
+                        ProjectLink(project: project, isUnread: unread.contains(project)) {
+                            withAnimation { pocket.forget(project) }
+                        }
                     }
                     .deleteDisabled(true)
                 } header: {
-                    WholePoints { Text("Recent") }
+                    SectionTitle(title: "Recent").pinned()
                 }
             }
             if pocket.account != nil { ownSection(own, unread) }
-            if pocket.account == nil, known.isEmpty { vacancy }
+            if pocket.account == nil { if known.isEmpty { vacancy } else { Hint() } }
         }
-        .hidesUnderBar(.systemGroupedBackground, edges: [.top, .bottom])
+        .listStyle(.plain)
+        .hidesUnderBar()
         .measuresPage()
-        .navigationTitle("Projects")
-        .toolbar {
-            if !pocket.pinned.isEmpty {
-                ToolbarItem(placement: .topBarLeading) { EditButton().tint(mode.isEditing ? Color.filled : nil) }
-            }
-            ToolbarItem(placement: .topBarTrailing) {
-                Button("Find a Repository", systemImage: "plus") { stage.sheet = .picker }
-            }
-            AccountButton()
-        }
-        .environment(\.editMode, $mode)
-        // The button that ends it goes along with the last pin.
-        .onChange(of: pocket.pinned.isEmpty) { if pocket.pinned.isEmpty { withAnimation { mode = .inactive } } }
         .refreshable { await library.refresh() }
-        .task { library.start() }
-        .onChange(of: pocket.reconnections) { library.start() }
     }
 
     @ViewBuilder private func ownSection(_ own: [Repository], _ unread: Set<Project>) -> some View {
         if library.repositories.isEmpty {
             if library.isLoading {
-                Section { ProjectBones() }
+                ProjectBones()
             } else if let error = library.error, !pocket.isRejected {
-                Section("Your Repositories") {
-                    Notice(text: error, action: ("Try Again", { library.start() }))
-                }
-            } else if library.isComplete, let page = pocket.choicePage {
-                Section("Your Repositories") { ChoiceRow(page: page) }
+                Notice(text: error, action: ("Try Again", { library.loadAll() })).listRowSeparator(.hidden)
             }
         } else if !own.isEmpty {
             Section {
-                ForEach(own.prefix(Self.portion)) { repository in
-                    ProjectLink(project: repository.project, isUnread: unread.contains(repository.project))
-                        .swipeActions(edge: .leading) { PinButton(project: repository.project).tint(.orange) }
-                }
-                if own.count > Self.portion || !library.isComplete {
-                    NavigationLink("Show All", value: Route.repositories)
+                ForEach(own) { ProjectLink(project: $0.project, isUnread: unread.contains($0.project)) }
+                if !library.isComplete, library.isLoading {
+                    Patience { ProgressView() }.frame(maxWidth: .infinity).listRowSeparator(.hidden)
                 }
             } header: {
-                WholePoints { Text("Your Repositories") }
+                SectionTitle(title: "Your Repositories").pinned()
             }
         }
+        if library.isComplete, let page = pocket.choicePage { ChoiceRow(page: page) }
     }
 
     private var vacancy: some View {
         Vacancy(
             title: "No Projects Yet", symbol: "folder",
-            detail: "Find a repository to read its pull requests, or sign in to see your own."
+            detail: "Find a repository to read its pull requests and code, or sign in to see your own."
         ) {
-            Button("Find a Repository") { stage.sheet = .picker }.prominent()
+            Button("Find a Repository") { isSearching = true }.prominent()
             Button("Sign In") { stage.sheet = .signIn }
         }
+    }
+}
+
+// What can be entered, where nothing else tells it.
+private struct Hint: View {
+    @Environment(Stage.self) private var stage
+    @State private var clipboard = Clipboard()
+
+    var body: some View {
+        Group {
+            if clipboard.hasLink { PasteRow { stage.open($0) } }
+            Text("Find any repository on GitHub by its name, owner/repository or a link.")
+                .font(.footnote).foregroundStyle(Color.muted).listRowSeparator(.hidden)
+        }
+        .watches(clipboard)
     }
 }
 
@@ -119,14 +141,14 @@ struct ProjectRow: View {
             ? AnyLayout(VStackLayout(alignment: .leading, spacing: 8)) : AnyLayout(HStackLayout(spacing: 12))
         HStack(spacing: 12) {
             layout {
-                Avatar(name: project.owner, url: project.picture, size: 36, isRound: false)
-                VStack(alignment: .leading, spacing: 2) {
+                Avatar(name: project.owner, url: project.picture, size: 32, isRound: false)
+                VStack(alignment: .leading, spacing: 1) {
                     Name(project.name).foregroundStyle(.primary).lines(1).truncationMode(.middle)
                     HStack(spacing: 4) {
                         if isPrivate { Image(systemName: "lock.fill").imageScale(.small) }
                         Name(project.owner).lines(1).truncationMode(.middle)
                     }
-                    .font(.footnote).foregroundStyle(.secondary)
+                    .font(.footnote).foregroundStyle(Color.muted)
                 }
             }
             Spacer(minLength: 8)
@@ -142,15 +164,50 @@ struct ProjectRow: View {
 struct ProjectLink: View {
     let project: Project
     var isUnread = false
+    // Takes it out of the list, where that is possible.
+    var onRemove: (() -> Void)?
+    @Environment(\.editMode) private var mode
 
     var body: some View {
-        NavigationLink(value: Route.project(project)) {
-            WholePoints { ProjectRow(project: project, isUnread: isUnread) }
+        HStack(spacing: 0) {
+            RowLink(route: .project(project), overhang: 48) { ProjectRow(project: project, isUnread: isUnread) }
+                // The row is dragged then, and a slip would leave the page.
+                .disabled(mode?.wrappedValue.isEditing == true)
+            PinToggle(project: project).padding(.trailing, 4)
+        }
+        .listRowInsets(EdgeInsets())
+        .line(from: 60)
+        .swipeActions(edge: .trailing) {
+            if let onRemove { Button("Remove", systemImage: "trash", role: .destructive, action: onRemove) }
+            PinButton(project: project).tint(.orange)
         }
         .contextMenu {
             Section { PinButton(project: project) }
             Section { ProjectActions(project: project) }
         }
+    }
+}
+
+private struct PinToggle: View {
+    let project: Project
+    @Environment(Pocket.self) private var pocket
+    @Environment(Stage.self) private var stage
+    @Environment(\.editMode) private var mode
+
+    var body: some View {
+        let isPinned = pocket.isPinned(project)
+        Button {
+            stage.tick()
+            withAnimation { if isPinned { pocket.unpin(project) } else { pocket.pin(project) } }
+        } label: {
+            Image(systemName: isPinned ? "pin.fill" : "pin").font(.subheadline)
+                .foregroundStyle(isPinned ? AnyShapeStyle(.tint) : AnyShapeStyle(.tertiary))
+                .contentTransition(.symbolEffect(.replace))
+                .frame(width: 44, height: 44).contentShape(.rect)
+        }
+        .buttonStyle(.borderless)
+        .accessibilityLabel(isPinned ? "Unpin \(project.name)" : "Pin \(project.name)")
+        .opacity(mode?.wrappedValue.isEditing == true ? 0 : 1)
     }
 }
 
@@ -172,56 +229,44 @@ struct ProjectActions: View {
     let project: Project
 
     var body: some View {
-        Link(destination: project.url) { Label("Open on GitHub", systemImage: "arrow.up.right") }
-        ShareLink(item: project.url)
-        CopyLink(url: project.url)
+        WebActions(url: project.url)
+    }
+}
+
+// What every page of GitHub offers. It opens in the browser, also where this app could show it.
+struct WebActions: View {
+    let url: URL
+
+    // Side by side, so a menu has the room of two lines left for what it is about.
+    var body: some View {
+        ControlGroup {
+            Button("GitHub", systemImage: "arrow.up.right") { UIApplication.shared.open(url) }
+                .accessibilityLabel("Open on GitHub")
+            ShareLink(item: url)
+            CopyLink(url: url)
+        }
     }
 }
 
 struct ProjectBones: View {
     var body: some View {
         Patience {
-            VStack(alignment: .leading, spacing: 24) {
-                ForEach(0..<5, id: \.self) { index in
+            VStack(alignment: .leading, spacing: 22) {
+                ForEach(0..<6, id: \.self) { index in
                     HStack(spacing: 12) {
-                        RoundedRectangle(cornerRadius: 9, style: .continuous).fill(Color.primary.opacity(0.07))
-                            .frame(width: 36, height: 36)
+                        RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.primary.opacity(0.07))
+                            .frame(width: 32, height: 32)
                         VStack(alignment: .leading, spacing: 8) {
-                            Bone(width: [140, 180, 110, 160, 130][index])
-                            Bone(width: [80, 70, 90, 60, 75][index], height: 9)
+                            Bone(width: [140, 180, 110, 160, 130, 150][index])
+                            Bone(width: [80, 70, 90, 60, 75, 85][index], height: 9)
                         }
                     }
                 }
             }
             .padding(.vertical, 8)
         }
+        .listRowSeparator(.hidden)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("Loading repositories")
-    }
-}
-
-// Every repository of the account.
-struct RepositoriesScreen: View {
-    @Environment(RepositoriesModel.self) private var library
-    @State private var text = ""
-
-    var body: some View {
-        let words = text.trimmingCharacters(in: .whitespaces)
-        let shown = words.isEmpty ? library.repositories : library.repositories.filter { $0.matches(words) }
-        List {
-            if let error = library.error { Notice(text: error, action: ("Try Again", { library.loadAll() })) }
-            ForEach(shown) { ProjectLink(project: $0.project) }
-            if shown.isEmpty {
-                if library.isLoading { ProjectBones() } else if !words.isEmpty { NoResults(words: words) }
-            }
-        }
-        .hidesUnderBar(.systemGroupedBackground, edges: [.top, .bottom])
-        .searchesBelowTitle($text, prompt: "Search Repositories")
-        .autocorrectionDisabled()
-        .textInputAutocapitalization(.never)
-        .navigationTitle("Your Repositories")
-        .navigationBarTitleDisplayMode(.inline)
-        .refreshable { await library.refresh() }
-        .task { library.loadAll() }
     }
 }

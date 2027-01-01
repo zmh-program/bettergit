@@ -11,6 +11,8 @@ struct Login: Codable, Equatable, Sendable {
     // A sign-in through an app comes with a way to exchange a token that has run out. Each one works once.
     var refresh: String?
     var refreshExpires: Date?
+    // The app it came through, which is also the one that can renew it.
+    var app: Registration?
 
     static func read(_ keyring: any Keyring) async throws -> Self? {
         guard let raw = try keyring.read() else { return nil }
@@ -40,9 +42,10 @@ struct Account: Equatable, Sendable {
     let expires: Date?
     // It came from an app of the kind that is installed, and sees private repositories only where that was done.
     let isInstalled: Bool
+    let app: Registration?
 
     init(_ login: Login) {
-        (name, fullName, avatar) = (login.name, login.fullName, login.avatar)
+        (name, fullName, avatar, app) = (login.name, login.fullName, login.avatar, login.app)
         expires = login.refresh == nil ? login.expires : login.refreshExpires
         isInstalled = login.token.hasPrefix("ghu_")
         if login.token.hasPrefix("github_pat_") {

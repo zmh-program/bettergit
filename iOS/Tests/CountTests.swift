@@ -204,6 +204,21 @@ private func remark(_ id: String, _ body: String = "Hm", verdict: Verdict? = nil
         #expect(try await joined(later, full).updated == later.updated)
     }
 
+    // What is on the page is what was read, and a list only fills in what its source leaves out.
+    @Test func aPageIsCompletedByTheListItWasOpenedFrom() {
+        var listed = example(1, rev: "b", updated: 200, comments: 4)
+        (listed.checks, listed.decision, listed.commitCount) = (.failing, .approved, 3)
+        listed.reviewers = [Reviewer(name: "mia", avatar: nil, verdict: .approved)]
+        let whole = plain.completed(by: listed)
+        #expect(whole.head == "a" && whole.updated == plain.updated && whole.title == plain.title)
+        #expect(whole.checks == .failing && whole.decision == .approved && whole.reviewers?.map(\.name) == ["mia"])
+        #expect([whole.commitCount, whole.commentCount, whole.additions, whole.fileCount] == [3, 4, 1, 1])
+        var known = plain
+        (known.checks, known.reviewers) = (.passing, [])
+        #expect(known.completed(by: listed).checks == .passing && known.completed(by: listed).reviewers == [])
+        #expect(plain.completed(by: nil) == plain)
+    }
+
     @Test func aSourceThatKnowsLessReplacesNothing() async throws {
         let found = Pull(
             id: plain.id, title: plain.title, body: "", author: "dev", avatar: nil, state: .open,

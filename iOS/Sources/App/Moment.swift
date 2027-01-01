@@ -33,13 +33,26 @@ struct Moment: Equatable {
     }
 }
 
+extension Moment {
+    // The title of a day, by the same rule.
+    static func day(_ date: Date, now: Date = .now, calendar: Calendar = .current, locale: Locale = .current) -> String
+    {
+        if calendar.isDate(date, inSameDayAs: now) || date > now { return "Today" }
+        let days = calendar.dateComponents([.day], from: date, to: calendar.startOfDay(for: now)).day ?? 0
+        if days <= 1 { return "Yesterday" }
+        if calendar.isDate(date, equalTo: now, toGranularity: .month) { return "\(days) days ago" }
+        let style = Date.FormatStyle(locale: locale, calendar: calendar, timeZone: calendar.timeZone).month(.wide).day()
+        return date.formatted(calendar.isDate(date, equalTo: now, toGranularity: .year) ? style : style.year())
+    }
+}
+
 struct TimeLabel: View {
     let date: Date
 
     var body: some View {
         TimelineView(.everyMinute) { _ in
             let moment = Moment(date, now: .now)
-            Text(moment.text).fontWeight(.regular).foregroundStyle(Color.secondary).monospacedDigit()
+            Text(moment.text).fontWeight(.regular).foregroundStyle(Color.muted).monospacedDigit()
                 .whole().accessibilityLabel(moment.spoken)
         }
     }

@@ -71,6 +71,22 @@ import Testing
         }
     }
 
+    // The page tells what is new while the visit is still to be noted.
+    @Test func whatIsNewIsKnownBeforeItWasNoted() {
+        make { _, ledger in
+            let pull = example(1)
+            #expect(ledger[pull.id] == nil)
+            ledger.see(pull, asOf: Date(timeIntervalSince1970: 110))
+            @MainActor func before(_ head: String) -> String? { ledger[pull.id]?.before(head)?.head }
+            #expect(before("a") == nil && before("b") == "a" && ledger[pull.id]?.before == nil)
+            ledger.see(example(1, rev: "b"))
+            #expect(before("b") == "a" && before("c") == "a")
+            // A source that does not name the commit changes nothing, and a branch can go back to where it was.
+            #expect(before("") == "a" && before("a") == nil)
+            #expect(ledger[pull.id]?.before("c")?.date == Date(timeIntervalSince1970: 110))
+        }
+    }
+
     @Test func markingUnreadKeepsTheLastVisit() {
         make { _, ledger in
             let pull = example(1, updated: 100, comments: 5)
@@ -127,9 +143,11 @@ import Testing
             let inbox = InboxModel(pocket)
             await inbox.refresh()
             #expect(inbox.unread.count == 2 && inbox.sections.count == 2)
+            #expect(
+                inbox.next(after: example(1).id)?.id.number == 2 && inbox.next(after: example(7).id)?.id.number == 1)
 
             try await ReviewModel(example(1).id, in: pocket).settle()
-            #expect(inbox.unread.map(\.id.number) == [2])
+            #expect(inbox.unread.map(\.id.number) == [2] && inbox.next(after: example(2).id) == nil)
             pocket.ledger.setDone(example(2), true)
             #expect(inbox.unread.isEmpty)
             #expect(inbox.sections.map(\.kind) == [.requested])
@@ -197,11 +215,12 @@ import Testing
             try await ReviewModel(example(1).id, in: pocket).settle()
             let visit = try #require(pocket.ledger[example(1).id]?.read)
             await phone.api.configure("b")
-            await phone.api.delayComments()
+            await phone.api.hold(.comments)
             let reader = ReviewModel(example(1).id, in: pocket)
             reader.start()
             try await until { reader.review?.pull.head == "b" }
             reader.stop()
+            await phone.api.letGo()
             #expect(pocket.ledger[example(1).id]?.read == visit)
             #expect(pocket.ledger[example(1).id]?.head == "b")
         }

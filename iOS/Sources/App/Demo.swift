@@ -11,8 +11,11 @@
             case welcome, guest, visitor, account, app, empty, expiring, rejected, offline, slow, locked
         }
 
-        static var link: ReviewLink? {
-            UserDefaults.standard.string(forKey: "demoOpen").flatMap { try? ReviewLink($0) }
+        static var link: Destination? {
+            guard let text = UserDefaults.standard.string(forKey: "demoOpen") else { return nil }
+            if let destination = URL(string: text).flatMap(Destination.init) { return destination }
+            guard let link = try? ReviewLink(text) else { return nil }
+            return link.pull.map { .pull($0, comment: nil) } ?? .project(link.project)
         }
 
         static func pocket() -> Pocket? {
@@ -33,8 +36,8 @@
             let pocket = Pocket(
                 keyring: DemoKeyring(suite: suite, isLocked: scene == .locked), disk: DiskStore(root: root),
                 defaults: defaults,
-                watchesNetwork: false, flow: UserDefaults.standard.bool(forKey: "demoDevice") ? flow : nil,
-                installation: DeviceFlow.installation(of: "better-git")
+                watchesNetwork: false, app: UserDefaults.standard.bool(forKey: "demoDevice") ? app : nil,
+                flow: flow
             ) { login, _ in
                 DemoService(scene: scene, isSignedIn: login != nil, isOther: login?.token == "github_pat_other")
             }
@@ -42,10 +45,26 @@
             return pocket
         }
 
-        // A sign-in with a code that is entered a few seconds after it came. Offered with `-demoDevice YES`.
-        private static let flow = DeviceFlow(client: "demo") { path, _ in
+        nonisolated private static let app = Registration(client: "Iv23demo", slug: "better-git-demo")
+
+        // A sign-in with a code that is entered a few seconds after it came. Offered with `-demoDevice YES`, or by an
+        // app of one's own. One with an ID that ends in "off" has no codes the first time.
+        nonisolated private static func flow(_ app: Registration) -> DeviceFlow {
+            DeviceFlow(client: app.client, send: { try await answer($0, $1) })
+        }
+
+        nonisolated private static let refused = Mutex(false)
+
+        nonisolated private static func answer(_ path: String, _ values: [String: String]) async throws -> Data {
             try await Task.sleep(for: .milliseconds(300))
             if path == "device/code" {
+                let isOff =
+                    values["client_id"]?.hasSuffix("off") == true
+                    && refused.withLock { wasRefused in
+                        defer { wasRefused = true }
+                        return !wasRefused
+                    }
+                if isOff { return Data(#"{"error":"device_flow_disabled"}"#.utf8) }
                 started.withLock { $0 = .now }
                 return Data(
                     """
@@ -69,7 +88,8 @@
                     name: "sam-rivera", token: scene == .app ? "ghu_demo" : "github_pat_demo", scope: scope,
                     fullName: "Sam Rivera",
                     avatar: DemoData.picture("sam-rivera"),
-                    expires: Date(timeIntervalSinceNow: (scene == .expiring ? 5 : 74) * 86_400))
+                    expires: Date(timeIntervalSinceNow: (scene == .expiring ? 5 : 74) * 86_400),
+                    app: scene == .app ? app : nil)
                 try? Login.write(login, to: DemoKeyring(suite: "demo"))
             }
             if scene != .welcome, scene != .visitor {
@@ -82,12 +102,19 @@
                     Dictionary(uniqueKeysWithValues: (pinned + visited).map { ($0, since) }),
                     forKey: "followed.\(scope)")
             }
+            defaults.set(
+                ["fieldnotes/markdown-kit#88": Remark.later.rawValue, "lumen/gateway#1201": Remark.doubted.rawValue],
+                forKey: "remarks.\(scope)")
             let ledger = Ledger(defaults, key: "ledger.\(scope)")
             for pull in DemoData.feed.pulls where DemoData.read.contains(pull.id.number) { ledger.markRead([pull]) }
-            // Read yesterday, before the last three comments were written.
+            // Read yesterday, before the last two commits and three comments came.
             let before = Date(timeIntervalSinceNow: -26 * 3_600)
             let main = DemoData.main
-            ledger.see(DemoData.copy(main, updated: before), comments: (main.commentCount ?? 0) - 3, asOf: before)
+            ledger.see(
+                DemoData.copy(main, updated: before, head: DemoData.read482), comments: (main.commentCount ?? 0) - 3,
+                asOf: before)
+            let project = main.id.project
+            ledger.see(project, head: DemoData.commits(project)[6].sha, now: before)
         }
 
         private static func seed(_ name: String) {
@@ -207,11 +234,15 @@
 
         func pull(_ id: PullID) async throws -> Pull {
             try await wait()
-            guard let pull = DemoData.pulls.first(where: { $0.id == id }) else {
-                throw ReaderError.message("Not found. Check the link or your access to this repository.")
-            }
+            guard let pull = DemoData.pulls.first(where: { $0.id == id }) else { throw ReaderError.missing }
             let files = DemoData.files(id)
             return DemoData.copy(pull, body: DemoData.description, files: files)
+        }
+
+        func issue(_ id: PullID) async throws -> Edition {
+            try await wait()
+            guard let issue = DemoData.issue(id) else { throw ReaderError.missing }
+            return issue
         }
 
         func files(_ id: PullID) async throws -> Batch<ChangedFile> {
@@ -219,14 +250,105 @@
             return Batch(items: DemoData.files(id), warnings: [])
         }
 
+        // They come a little after the files, as they do from GitHub.
         func comments(_ id: PullID) async throws -> Batch<ReviewComment> {
             try await wait()
+            try await Task.sleep(for: .milliseconds(160))
             return Batch(items: DemoData.comments(id), warnings: [])
         }
 
         func blob(_ project: Project, sha: String) async throws -> Data {
             try await wait()
-            return Data((DemoData.sources[sha] ?? "").utf8)
+            return DemoData.blob(sha) ?? Data()
+        }
+
+        func headway(_ id: PullID) async throws -> Headway {
+            try await wait()
+            return id == DemoData.main.id ? Headway(threads: ["inline-1": true]) : Headway()
+        }
+
+        func history(
+            _ project: Project, of branch: String?, path: String?, after cursor: String?
+        ) async throws -> Log {
+            try await wait()
+            let commits = DemoData.commits(project).enumerated().filter { path == nil || $0.offset % 5 == 1 }.map(
+                \.element)
+            let start = cursor.flatMap { Int($0) } ?? 0
+            let end = min(start + 30, commits.count)
+            return Log(
+                commits: Array(commits[start..<end]), next: end < commits.count ? String(end) : nil, branch: "main")
+        }
+
+        func commits(_ id: PullID) async throws -> Batch<Commit> {
+            try await wait()
+            return Batch(items: DemoData.series(id), warnings: [])
+        }
+
+        func commit(_ project: Project, _ sha: String) async throws -> Change {
+            try await wait()
+            guard let change = DemoData.change(project, sha) else { throw ReaderError.missing }
+            return change
+        }
+
+        func compare(_ project: Project, _ base: String, _ head: String) async throws -> Change {
+            try await wait()
+            guard let change = DemoData.comparison(project, base, head) else { throw ReaderError.missing }
+            return change
+        }
+
+        func tree(_ project: Project, at commit: String?) async throws -> Tree {
+            try await wait()
+            return DemoData.tree(project)
+        }
+
+        func branches(_ project: Project) async throws -> [String] {
+            try await wait()
+            return [
+                "main", "mia-okafor/timeline-ruler", "noor-h/keep-the-scroll-position", "release/4.1", "release/4.2",
+            ]
+        }
+
+        func code(matching text: String, in project: Project) async throws -> [Finding] {
+            try await wait()
+            return DemoData.findings(text)
+        }
+
+        func blame(_ path: String, in project: Project, at commit: String) async throws -> [Blame] {
+            try await wait()
+            return DemoData.blame(path, project)
+        }
+
+        func app(_ slug: String) async throws -> Registration {
+            try await wait()
+            guard slug != "nobody", let app = Registration(client: "Iv23\(slug)", slug: slug, name: slug.capitalized)
+            else { throw ReaderError.missing }
+            return app
+        }
+
+        func isInstalled() async throws -> Bool { false }
+
+        func checks(_ project: Project, _ sha: String) async throws -> Batch<Check> {
+            try await wait()
+            // The app was not given this one.
+            if scene == .app { throw ReaderError.denied }
+            return Batch(items: DemoData.checks(sha), warnings: [])
+        }
+
+        func person(_ login: String) async throws -> Person {
+            try await wait()
+            guard let person = DemoData.person(login) else { throw ReaderError.missing }
+            return person
+        }
+
+        func people(matching text: String) async throws -> [Person] {
+            try await wait()
+            return (DemoData.people + DemoData.owners).filter { $0.localizedCaseInsensitiveContains(text) }
+                .compactMap(DemoData.person)
+        }
+
+        func work(of login: String) async throws -> Work {
+            try await wait()
+            return DemoData.work(login)
         }
     }
 #endif

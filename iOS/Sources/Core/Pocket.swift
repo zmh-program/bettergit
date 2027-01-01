@@ -20,6 +20,7 @@ final class Pocket {
     // What was opened on this phone, the last one first.
     private(set) var visited: [Project] = []
     private(set) var ledger: Ledger
+    private(set) var viewed: Viewed
     // Another account is another session. A new token for the same one is not.
     private(set) var session = UUID()
     private(set) var renewals = 0
@@ -33,11 +34,18 @@ final class Pocket {
         }
     }
 
+    // An app that the person registered themselves. Whoever is signed in, it is a choice for the phone.
+    private(set) var ownApp: Registration? {
+        didSet { defaults.set(ownApp.flatMap { try? JSONEncoder().encode($0) }, forKey: "app") }
+    }
+    // What a code can be had from. nil when only a token can sign in.
+    var app: Registration? { ownApp ?? builtApp }
+
     let disk: DiskStore
-    // nil when only a token can sign in.
-    let flow: DeviceFlow?
-    private let installation: URL?
+    private let builtApp: Registration?
+    @ObservationIgnored let flow: @Sendable (Registration) -> DeviceFlow
     @ObservationIgnored let downloads = Downloads()
+    @ObservationIgnored let shelf = Shelf()
     @ObservationIgnored private(set) var reading: Reading
     @ObservationIgnored private let defaults: UserDefaults
     @ObservationIgnored private let keyring: any Keyring
@@ -60,6 +68,12 @@ final class Pocket {
     // Since when each project is followed.
     private var followed: [String: Date] = [:]
     private var hidden: Set<String> = []
+    // The files of each project that were read here, the last one first.
+    private var files: [String: [String]] = [:]
+    // What the reader made of pull requests, by the names it is saved under.
+    private var remarks: [String: String] = [:]
+    // Commits that a list told about, for the moment before one of them has loaded.
+    @ObservationIgnored private var knownCommits: [String: Commit] = [:]
 
     static let guest = "public"
 
@@ -67,24 +81,28 @@ final class Pocket {
     private enum Key: String, CaseIterable {
         // The only list of an earlier version. It is read once and stays where it is.
         case library
-        case positions, pinned, visited, followed, ledger, filters, hidden, place
+        // The filters belonged to an earlier version as well, and only leave with the account.
+        case positions, pinned, visited, followed, ledger, filters, hidden, place, viewed, panes, files, remarks
 
         func of(_ scope: String) -> String { "\(rawValue).\(scope)" }
     }
 
     init(
         keyring: any Keyring = Vault(), disk: DiskStore = DiskStore(), defaults: UserDefaults = .standard,
-        watchesNetwork: Bool = true, flow: DeviceFlow? = .registered, installation: URL? = DeviceFlow.installation,
+        watchesNetwork: Bool = true, app: Registration? = .built,
+        flow: @escaping @Sendable (Registration) -> DeviceFlow = { DeviceFlow(client: $0.client) },
         connect: @escaping @Sendable (Login?, GitHub.Renewal?) -> any Service = {
             GitHub(token: $0?.token, expires: $0?.expires, renewal: $1)
         }
     ) {
         (self.keyring, self.disk, self.defaults) = (keyring, disk, defaults)
         (self.watchesNetwork, self.flow, self.connect) = (watchesNetwork, flow, connect)
-        self.installation = installation
+        builtApp = app
+        ownApp = defaults.data(forKey: "app").flatMap { try? JSONDecoder().decode(Registration.self, from: $0) }
         downloadsInbox = defaults.object(forKey: "downloadsInbox") as? Bool ?? true
         reading = Reading(service: connect(nil, nil), disk: disk, scope: Self.guest)
         ledger = Ledger(defaults, key: Key.ledger.of(Self.guest))
+        viewed = Viewed(defaults, key: Key.viewed.of(Self.guest))
     }
 
     func start() {
@@ -120,7 +138,7 @@ final class Pocket {
         let scope = login?.scope ?? Self.guest
         reading = Reading(service: service(for: login), disk: disk, scope: scope)
         downloads.stop()
-        (lists, known, opened, addressed) = ([:], [:], [], [])
+        (lists, known, opened, addressed, knownCommits) = ([:], [:], [], [], [:])
         (isRejected, trouble) = (false, nil)
 
         func projects(_ key: Key) -> [Project]? {
@@ -136,8 +154,11 @@ final class Pocket {
         followed = defaults.dictionary(forKey: Key.followed.of(scope)) as? [String: Date] ?? [:]
         follow(pinned + visited)
         hidden = Set(defaults.stringArray(forKey: Key.hidden.of(scope)) ?? [])
+        files = defaults.dictionary(forKey: Key.files.of(scope)) as? [String: [String]] ?? [:]
+        remarks = defaults.dictionary(forKey: Key.remarks.of(scope)) as? [String: String] ?? [:]
         let isFirst = defaults.object(forKey: Key.ledger.of(scope)) == nil
         ledger = Ledger(defaults, key: Key.ledger.of(scope))
+        viewed = Viewed(defaults, key: Key.viewed.of(scope))
         if isFirst { ledger.adopt(positions.mapValues(\.saved)) }
         isReady = true
         warming?.cancel()
@@ -148,8 +169,8 @@ final class Pocket {
     private func warm() async {
         let scope = reading.scope
         let projects = pinned + visited
-        for project in projects {
-            let key = Reading.listKey(project)
+        let keys = projects.flatMap { [Reading.listKey($0), Reading.listKey($0, .past), Reading.oldListKey($0)] }
+        for key in keys {
             guard let saved = await disk.load([Pull].self, key: key, scope: scope) else { continue }
             guard !Task.isCancelled else { return }
             if lists[key] == nil { lists[key] = saved }
@@ -257,18 +278,6 @@ final class Pocket {
         defaults.set(next.sorted(), forKey: Key.hidden.of(reading.scope))
     }
 
-    func filter(of project: Project) -> PullFilter {
-        let saved = defaults.dictionary(forKey: Key.filters.of(reading.scope)) as? [String: String]
-        return saved?[project.id].flatMap(PullFilter.init) ?? .all
-    }
-
-    func setFilter(_ filter: PullFilter, of project: Project) {
-        let key = Key.filters.of(reading.scope)
-        var saved = defaults.dictionary(forKey: key) as? [String: String] ?? [:]
-        saved[project.id] = filter == .all ? nil : filter.rawValue
-        defaults.set(saved, forKey: key)
-    }
-
     // MARK: Pull requests
 
     // The last list of a project, so coming back to it takes no time.
@@ -285,7 +294,7 @@ final class Pocket {
     // How a list shows one of its own. Each source leaves something out, and all lists are to say the same.
     func current(_ pull: Pull) -> Pull { known[pull.id] ?? pull }
 
-    var knownPulls: [Pull] { Array(known.values) }
+    var knownPulls: [Pull] { known.values.filter { $0.issue == nil } }
 
     // What was saved is behind what GitHub said since then.
     func meet(_ pulls: [Pull], areSaved: Bool = false) {
@@ -325,10 +334,53 @@ final class Pocket {
         return addressed.contains(pull.id) || followed[pull.id.project.id].map { pull.updated > $0 } ?? false
     }
 
+    // It belongs to the pull request, whatever is pushed to that later. One that only another version knows stays as it
+    // is until there is a new one.
+    func remark(on id: PullID) -> Remark { remarks[id.id].flatMap(Remark.init) ?? .empty }
+
+    func setRemark(_ remark: Remark, on id: PullID) {
+        remarks[id.id] = remark == .empty ? nil : remark.rawValue
+        defaults.set(remarks, forKey: Key.remarks.of(reading.scope))
+    }
+
+    // MARK: Commits and files
+
+    func meet(_ commits: [Commit]) {
+        if knownCommits.count > 2_000 { knownCommits = [:] }
+        for commit in commits {
+            let key = "\(commit.project.id)@\(commit.sha)"
+            knownCommits[key] = commit.completed(by: knownCommits[key])
+        }
+    }
+
+    func commit(_ project: Project, _ sha: String) -> Commit? { knownCommits["\(project.id)@\(sha)"] }
+
+    func recentFiles(in project: Project) -> [String] { files[project.id] ?? [] }
+
+    func noteFile(_ path: String, in project: Project) {
+        let old = recentFiles(in: project)
+        guard old.first != path else { return }
+        files[project.id] = [path] + old.filter { $0 != path }.prefix(19)
+        defaults.set(files, forKey: Key.files.of(reading.scope))
+    }
+
     // What was open, for the next start. The system forgets what it keeps for a scene when the app ends in front.
     var place: Data? {
         get { defaults.data(forKey: Key.place.of(reading.scope)) }
         set { defaults.set(newValue, forKey: Key.place.of(reading.scope)) }
+    }
+
+    // Which side of a project was open the last time.
+    func pane(of project: Project) -> String? { panes[project.id] }
+
+    func setPane(_ name: String, of project: Project) {
+        var saved = panes
+        saved[project.id] = name
+        defaults.set(saved, forKey: Key.panes.of(reading.scope))
+    }
+
+    private var panes: [String: String] {
+        defaults.dictionary(forKey: Key.panes.of(reading.scope)) as? [String: String] ?? [:]
     }
 
     struct Position: Codable {
@@ -343,11 +395,13 @@ final class Pocket {
         return (try? JSONDecoder().decode([String: Position].self, from: data)) ?? [:]
     }
 
-    func position(in id: PullID) -> Position? { positions[id.id] }
+    func position(in id: PullID) -> Position? { position(in: id.id) }
 
-    func remember(_ pull: Pull, file: String, line: Int?) {
+    func position(in id: String) -> Position? { positions[id] }
+
+    func remember(_ id: String, revision: String, file: String, line: Int?) {
         var saved = positions
-        saved[pull.id.id] = Position(revision: pull.revision, file: file, line: line, saved: Date())
+        saved[id] = Position(revision: revision, file: file, line: line, saved: Date())
         if saved.count > 100, let oldest = saved.min(by: { $0.value.saved < $1.value.saved }) {
             saved.removeValue(forKey: oldest.key)
         }
@@ -364,6 +418,7 @@ final class Pocket {
         // Nothing that is still being read or saved brings it back.
         warming?.cancel()
         (lists, opened) = ([:], [])
+        shelf.clear()
         try await disk.clear(scope: reading.scope)
     }
 
@@ -379,9 +434,10 @@ final class Pocket {
     }
 
     func signIn(
-        _ grant: DeviceFlow.Grant, replacing isWanted: (Profile) async -> Bool = { _ in true }
+        _ grant: DeviceFlow.Grant, through app: Registration?,
+        replacing isWanted: (Profile) async -> Bool = { _ in true }
     ) async throws {
-        var draft = Login(name: "", token: "", scope: "")
+        var draft = Login(name: "", token: "", scope: "", app: app)
         draft.take(grant)
         try await signIn(draft, isWanted)
     }
@@ -397,16 +453,72 @@ final class Pocket {
                 name: profile.login, token: draft.token,
                 scope: isSame ? login?.scope ?? UUID().uuidString : UUID().uuidString, fullName: profile.name,
                 avatar: profile.avatar, expires: draft.expires ?? profile.expires, refresh: draft.refresh,
-                refreshExpires: draft.refreshExpires)
+                refreshExpires: draft.refreshExpires, app: draft.app)
         }
     }
 
     func signOut() async throws { try await change { nil } }
 
     // Where the person chooses the repositories that this sign-in reads. A token was told when it was made.
-    var choicePage: URL? { account?.isInstalled == true ? installation : nil }
+    var choicePage: URL? {
+        guard let account, account.isInstalled else { return nil }
+        // An earlier version only knew the app it was built with. One that was added by its ID alone is found in the
+        // list of its owner.
+        guard let app = account.app ?? builtApp else { return nil }
+        return app.installation ?? (app.client == builtApp?.client ? nil : app.settings)
+    }
 
     func noteChoice() { choices += 1 }
+
+    // Nobody chose anything for the app of this sign-in yet, so there is not much that it can read.
+    func needsChoice() async -> Bool {
+        guard choicePage != nil else { return false }
+        return (try? await reading.service.isInstalled()) == false
+    }
+
+    // MARK: An app of one's own
+
+    // What one is called that was proposed on this phone, and is not known to be there yet.
+    private(set) var proposedApp: String? {
+        get { defaults.string(forKey: "proposedApp") }
+        set { defaults.set(newValue, forKey: "proposedApp") }
+    }
+
+    // GitHub's form for a new one. It keeps its name until it was added, so it is found whenever the person is back.
+    func appForm() -> URL {
+        let name = proposedApp ?? Registration.proposal()
+        proposedApp = name
+        return Registration.form(named: name)
+    }
+
+    // What is public about an app. The one that was proposed also tells what belongs to an ID that is entered.
+    func findApp(_ mention: Registration.Mention) async throws -> Registration {
+        let guest = connect(nil, nil)
+        switch mention {
+        case .slug(let slug):
+            do { return try await guest.app(slug) } catch ReaderError.missing {
+                throw ReaderError.message(
+                    "GitHub doesn’t show an app with this name. If it’s private, enter its Client ID instead.")
+            }
+        case .client(let client):
+            guard let app = Registration(client: client) else { throw DeviceFlow.Failure.unknown }
+            guard let slug = proposedApp.flatMap({ Registration.Mention.slug(of: $0) }),
+                let known = try? await guest.app(slug), known.client == client
+            else { return app }
+            return known
+        }
+    }
+
+    // It only takes the place of another one when GitHub hands out codes for it.
+    func addApp(_ app: Registration) async throws {
+        _ = try await flow(app).code()
+        try Task.checkCancellation()
+        ownApp = app
+        proposedApp = nil
+    }
+
+    // Who signed in through it stays signed in.
+    func removeApp() { ownApp = nil }
 
     // An account of an earlier version has no picture, and how long its token lasts is not known.
     func completeAccount() async {
@@ -438,10 +550,11 @@ final class Pocket {
         guard let login, login.scope == scope else { throw CancellationError() }
         guard login.token == used else { return login.token }
         if let exchange, exchange.scope == scope { return try await exchange.task.value }
-        guard let flow, let refresh = login.refresh else { throw ReaderError.rejected }
-        let task = Task {
+        // Only the app it came through can do it, whichever is used for signing in by now.
+        guard let app = login.app ?? builtApp, let refresh = login.refresh else { throw ReaderError.rejected }
+        let task = Task { [flow] in
             defer { if exchange?.scope == scope { exchange = nil } }
-            let grant = try await flow.renewed(refresh)
+            let grant = try await flow(app).renewed(refresh)
             guard var next = self.login, next.scope == scope else { throw CancellationError() }
             // The same person signed in anew in the meantime.
             guard next.token == used else { return next.token }
@@ -485,6 +598,7 @@ final class Pocket {
             try? await disk.copy(from: old, to: next.scope)
         }
         session = UUID()
+        shelf.clear()
         restore(next)
         guard old != Self.guest else { return }
         for key in Key.allCases { defaults.removeObject(forKey: key.of(old)) }
@@ -496,6 +610,17 @@ extension Pull {
     // How much of a pull request its source told. A search leaves out the branches, and a plain list the lines.
     private var detail: Int { head.isEmpty ? 0 : additions == nil ? 1 : 2 }
 
+    // With what only another source told. Nothing that is known here is replaced.
+    func completed(by other: Pull?) -> Pull {
+        guard let other else { return self }
+        var pull = self
+        (pull.checks, pull.decision) = (checks ?? other.checks, decision ?? other.decision)
+        (pull.reviewers, pull.commitCount) = (reviewers ?? other.reviewers, commitCount ?? other.commitCount)
+        (pull.additions, pull.deletions) = (additions ?? other.additions, deletions ?? other.deletions)
+        (pull.fileCount, pull.commentCount) = (fileCount ?? other.fileCount, commentCount ?? other.commentCount)
+        return pull
+    }
+
     // Every source leaves something out that another one told.
     fileprivate func joined(with known: Pull?) -> Pull {
         guard let known else { return self }
@@ -503,7 +628,9 @@ extension Pull {
             var pull = detail < known.detail ? known : self
             pull.checks = checks ?? known.checks
             pull.decision = decision ?? known.decision
+            pull.reviewers = reviewers ?? known.reviewers
             pull.commentCount = commentCount ?? known.commentCount
+            pull.commitCount = commitCount ?? known.commitCount
             return pull
         }
         // What was said may have changed it, so that number is only kept with what it was counted for.
@@ -511,6 +638,8 @@ extension Pull {
         if pull.head == old.head {
             pull.checks = pull.checks ?? old.checks
             pull.decision = pull.decision ?? old.decision
+            pull.reviewers = pull.reviewers ?? old.reviewers
+            pull.commitCount = pull.commitCount ?? old.commitCount
         }
         if pull.revision == old.revision, pull.additions == nil {
             (pull.additions, pull.deletions, pull.fileCount) = (old.additions, old.deletions, old.fileCount)

@@ -1,10 +1,35 @@
 import Foundation
 import Observation
 
-// One pull request as one reader has it open. Two tabs can each hold their own.
+// What a reader needs, whether it shows a pull request or some commits.
+@MainActor
+protocol Readable: AnyObject, Observable {
+    var project: Project { get }
+    var content: Manuscript? { get }
+    var isLoading: Bool { get }
+    var error: String? { get }
+    var focusPath: String? { get }
+    var focusLine: Int? { get }
+    // Gets ready what is saved, while a finger still rests on what leads here.
+    func warm()
+    func start()
+    func stop()
+    // It was kept since it was read the last time, and is opened again.
+    func reopen()
+    func resume(now: Date)
+    func refresh() async
+    func source(_ file: ChangedFile) async throws -> SourceFile
+    func remember(file: String, line: Int?)
+    func isNew(_ comment: ReviewComment) -> Bool
+    func isViewed(_ file: ChangedFile) -> Bool
+    func setViewed(_ file: ChangedFile, _ isViewed: Bool)
+}
+
+// One pull request as one reader has it open.
 @MainActor @Observable
-final class ReviewModel {
+final class ReviewModel: Readable {
     let id: PullID
+    // What is known about it, also before the rest is there. It is what the review is about, with what only lists tell.
     private(set) var preview: Pull?
     private(set) var review: Review?
     private(set) var focusPath: String?
@@ -13,6 +38,8 @@ final class ReviewModel {
     private(set) var lastVisit: Date?
     var isLoading: Bool { loader.isLoading }
     var error: String? { loader.error }
+    var project: Project { id.project }
+    var content: Manuscript? { review?.content }
 
     @ObservationIgnored private let pocket: Pocket
     @ObservationIgnored private let loader: Loader
@@ -24,9 +51,26 @@ final class ReviewModel {
         preview = pocket.pull(id)
     }
 
+    // It only counts as read once it is opened.
+    func warm() {
+        guard review == nil, !isLoading else { return }
+        loader.begin(hasContent: true) { [self] turn in
+            guard let saved = await turn.reader.cached(id) else { return }
+            let result = try await turn.reader.render(saved)
+            try loader.check(turn)
+            present(result, edition: saved)
+        }
+    }
+
     func start() { begin() }
 
     func stop() { loader.stop() }
+
+    func reopen() {
+        stop()
+        isVisited = false
+        if let pull = review?.pull { focus(pull) }
+    }
 
     // Back in front after a while, or after something went wrong.
     func resume(now: Date = .now) {
@@ -43,33 +87,31 @@ final class ReviewModel {
         loader.begin(hasContent: self.review != nil) { [self] turn in
             visit()
             let reader = turn.reader
-            async let first = reader.service.pull(id)
             if review == nil, let saved = await reader.cached(id) {
                 let result = try await reader.render(saved)
                 try loader.check(turn)
                 present(result, edition: saved)
             }
-            let metadata = try await first
-            try loader.check(turn)
-            if review == nil { preview = metadata }
-            if !force, edition?.matches(metadata) == true {
-                pocket.answered()
-                return
+            let next = try await reader.fetch(id, previous: edition, listed: pocket.pull(id), isForced: force) {
+                await self.take($0, turn)
             }
-            let next = try await reader.fetch(id, previous: edition, metadata: metadata) { [self] early in
-                await displayEarly(early, turn)
-            }
-            let result = try await reader.render(next)
             try loader.check(turn)
             pocket.answered()
+            guard let next else { return }
+            let result = try await reader.render(next)
+            try loader.check(turn)
             present(result, edition: next)
             try await reader.disk.saveReview(next, scope: reader.scope)
+            try await reader.keepFiles(of: next)
         }
     }
 
-    private func displayEarly(_ result: Review, _ turn: Loader.Turn) {
+    private func take(_ news: Reading.News, _ turn: Loader.Turn) {
         guard (try? loader.check(turn)) != nil else { return }
-        present(result, edition: nil)
+        switch news {
+        case .pull(let pull): if review == nil { preview = pull.completed(by: preview) }
+        case .review(let early): present(early, edition: nil)
+        }
     }
 
     private func visit() {
@@ -77,19 +119,22 @@ final class ReviewModel {
         isVisited = true
         lastVisit = pocket.ledger[id]?.read
         preview = preview ?? pocket.pull(id)
+        if let review { note(review, edition) }
+    }
+
+    private func focus(_ pull: Pull) {
+        let saved = pocket.position(in: id)
+        let matches = saved?.revision == pull.revision
+        focusPath = matches ? saved?.file : nil
+        focusLine = matches ? saved?.line : nil
     }
 
     private func present(_ result: Review, edition: Edition?) {
-        if review?.pull.revision != result.pull.revision {
-            let saved = pocket.position(in: id)
-            let matches = saved?.revision == result.pull.revision
-            focusPath = matches ? saved?.file : nil
-            focusLine = matches ? saved?.line : nil
-        }
-        preview = result.pull
+        if review?.pull.revision != result.pull.revision { focus(result.pull) }
+        preview = result.pull.completed(by: preview)
         self.edition = edition
         review = result
-        note(result, edition)
+        if isVisited { note(result, edition) }
     }
 
     // Only what was on the page was read. Comments that are still on their way were not.
@@ -110,6 +155,18 @@ final class ReviewModel {
         return comment.author != pocket.account?.name
     }
 
+    // The version that was read before the last push, until what came with it was looked at.
+    var before: Ledger.Visit? { pocket.ledger[id]?.before(preview?.head ?? "") }
+
+    func isViewed(_ file: ChangedFile) -> Bool {
+        pocket.viewed[file, in: id.id] ?? review?.viewed.contains(file.path) ?? false
+    }
+
+    func setViewed(_ file: ChangedFile, _ isViewed: Bool) {
+        guard !loader.hasEnded else { return }
+        pocket.viewed.set(file, in: id.id, isViewed)
+    }
+
     func source(_ file: ChangedFile) async throws -> SourceFile {
         guard !loader.hasEnded else { throw CancellationError() }
         guard let current = review?.files.first(where: { $0.file.path.utf8.elementsEqual(file.path.utf8) }),
@@ -125,6 +182,6 @@ final class ReviewModel {
 
     func remember(file: String, line: Int?) {
         guard let pull = review?.pull, !loader.hasEnded else { return }
-        pocket.remember(pull, file: file, line: line)
+        pocket.remember(id.id, revision: pull.revision, file: file, line: line)
     }
 }

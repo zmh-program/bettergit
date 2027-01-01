@@ -8,13 +8,17 @@ private actor Shelf: Service {
     private(set) var asked: [Int] = []
     private(set) var peak = 0
     private var running = 0
-    private var pause = Duration.milliseconds(4)
+    private var isPaired = false
+    private var isShut = false
     private var updated: TimeInterval = 1_000_000
     private var feed = Feed(requested: [], authored: [])
     private var isOffline = false
 
     func fill(_ count: Int) { feed = Feed(requested: (1...count).map { example($0) }, authored: []) }
-    func slow(_ pause: Duration) { self.pause = pause }
+    // Nothing arrives until it is opened. The first of a pair waits for another. Both hold on a busy Mac as well.
+    func shut() { isShut = true }
+    func open() { isShut = false }
+    func pair() { isPaired = true }
     func disconnect() { isOffline = true }
     func change(_ number: Int) {
         updated = 2_000_000
@@ -33,13 +37,17 @@ private actor Shelf: Service {
         running += 1
         peak = max(peak, running)
         defer { running -= 1 }
-        try await Task.sleep(for: pause)
+        let limit = ContinuousClock.now + patience
+        while isShut || isPaired && peak < 2 && .now < limit { try await Task.sleep(for: .milliseconds(2)) }
+        try await Task.sleep(for: .milliseconds(4))
         let file = ChangedFile(
             path: "App.swift", previousPath: nil, sha: "a", status: .modified, additions: 1, deletions: 0,
             patch: "@@ -0,0 +1 @@\n+let id = \(id.number)")
-        return Batch(items: [file], warnings: [])
+        return Batch(items: [file], warnings: [], head: "a")
     }
-    func comments(_ id: PullID) async throws -> Batch<ReviewComment> { Batch(items: [note("c")], warnings: []) }
+    func comments(_ id: PullID) async throws -> Batch<ReviewComment> {
+        Batch(items: [note("c")], warnings: [], head: "a")
+    }
     func blob(_ project: Project, sha: String) async throws -> Data { Data() }
 }
 
@@ -56,6 +64,7 @@ private actor Shelf: Service {
         try await exercise(Self.login) { phone in
             let shelf = Shelf()
             await shelf.fill(14)
+            await shelf.pair()
             let pocket = phone.launch(shelf)
             #expect(await pocket.ready())
             pocket.ledger.markRead([example(2)])
@@ -73,14 +82,14 @@ private actor Shelf: Service {
             #expect(await saved(pocket, 1...14) == [1] + Array(3...14))
             await inbox.refresh()
             try await until { pocket.downloads.isIdle }
-            #expect(await shelf.asked.count == 26)
+            #expect(await shelf.asked.count == 13)
 
             // A later launch finds them on the disk, and only what changed is loaded again.
             await shelf.change(5)
             let relaunched = phone.launch(shelf)
             await InboxModel(relaunched).refresh()
             try await until { relaunched.downloads.isIdle }
-            #expect(await shelf.asked.suffix(from: 26).allSatisfy { $0 == 5 })
+            #expect(await shelf.asked.suffix(from: 13).allSatisfy { $0 == 5 })
             #expect(
                 await relaunched.reading.cached(example(5).id)?.pull.updated == example(5, updated: 2_000_000).updated)
         }
@@ -107,7 +116,7 @@ private actor Shelf: Service {
         try await exercise(Self.login) { phone in
             let shelf = Shelf()
             await shelf.fill(4)
-            await shelf.slow(.milliseconds(60))
+            await shelf.shut()
             let pocket = phone.launch(shelf)
             #expect(await pocket.ready())
             await InboxModel(pocket).refresh()
@@ -115,10 +124,14 @@ private actor Shelf: Service {
 
             let reader = ReviewModel(example(9).id, in: pocket)
             reader.start()
+            // They would go on as soon as it has ended, which is before anybody could look.
+            pocket.downloads.hold()
+            await shelf.open()
             try await until { reader.review != nil && !reader.isLoading }
             // What had begun was dropped for it, and nothing else was asked for.
             #expect(Set(await shelf.asked) == [1, 2, 9])
             #expect(await saved(pocket, 1...4).isEmpty)
+            pocket.downloads.release()
             try await until { pocket.downloads.isIdle }
             #expect(await saved(pocket, 1...4) == [1, 2, 3, 4])
         }
@@ -128,7 +141,7 @@ private actor Shelf: Service {
         try await exercise(Self.login) { phone in
             let shelf = Shelf()
             await shelf.fill(2)
-            await shelf.slow(.milliseconds(40))
+            await shelf.shut()
             let pocket = phone.launch(shelf)
             #expect(await pocket.ready())
             let readers = [ReviewModel(example(8).id, in: pocket), ReviewModel(example(9).id, in: pocket)]
@@ -136,6 +149,7 @@ private actor Shelf: Service {
             await InboxModel(pocket).refresh()
             #expect(!pocket.downloads.isIdle)
             for reader in readers { reader.stop() }
+            await shelf.open()
             try await until { pocket.downloads.isIdle }
             #expect(await saved(pocket, 1...2) == [1, 2])
         }
@@ -186,13 +200,14 @@ private actor Shelf: Service {
         try await exercise(Self.login) { phone in
             let shelf = Shelf()
             await shelf.fill(8)
-            await shelf.slow(.milliseconds(30))
+            await shelf.shut()
             let pocket = phone.launch(shelf)
             #expect(await pocket.ready())
             await InboxModel(pocket).refresh()
             while await shelf.asked.count < 2 { try await Task.sleep(for: .milliseconds(2)) }
             try await pocket.signOut()
             #expect(pocket.downloads.isIdle)
+            await shelf.open()
             try await Task.sleep(for: .milliseconds(60))
             #expect(await shelf.asked.count == 2)
             #expect(await pocket.disk.usage(scope: "one") == 0)

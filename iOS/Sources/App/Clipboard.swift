@@ -50,7 +50,7 @@ struct PasteRow: View {
                 }
                 .buttonBorderShape(.capsule).tint(Color.filled)
             }
-            if let trouble { Text(trouble).font(.footnote).foregroundStyle(.secondary) }
+            if let trouble { Text(trouble).font(.footnote).foregroundStyle(Color.muted) }
         }
         .listRowSeparator(.hidden, edges: .top)
     }
@@ -66,7 +66,7 @@ struct PasteRow: View {
 }
 
 extension NSItemProvider {
-    fileprivate func loadAddress(_ take: @escaping @MainActor @Sendable (String?) -> Void) {
+    func loadAddress(_ take: @escaping @MainActor @Sendable (String?) -> Void) {
         if canLoadObject(ofClass: URL.self) {
             _ = loadObject(ofClass: URL.self) { url, _ in Task { await take(url?.absoluteString) } }
         } else {

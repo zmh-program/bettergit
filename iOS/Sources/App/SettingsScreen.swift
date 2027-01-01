@@ -58,7 +58,7 @@ struct SettingsScreen: View {
                 }
                 .padding(.vertical, 4)
                 .accessibilityElement(children: .combine)
-                LabeledContent("Access", value: account.kind.title)
+                LabeledContent("Access", value: account.app?.title ?? account.kind.title)
                 if let page = pocket.choicePage {
                     Button {
                         stage.web.open(page, onClose: pocket.noteChoice)
@@ -145,7 +145,7 @@ extension Account.Kind {
         switch self {
         case .fineGrained: "Fine-Grained Token"
         case .classic: "Classic Token"
-        case .app: "App Token"
+        case .app: "GitHub App"
         }
     }
 }

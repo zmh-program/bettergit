@@ -5,8 +5,6 @@ struct Root: View {
     @Environment(Pocket.self) private var pocket
     @State private var stage: Stage
     @State private var isReady = false
-    // Whether what was open the last time stands in its place.
-    @State private var isSettled = false
     // Counts how often the Keychain was asked.
     @State private var attempt = 0
     @State private var showsWelcome = false
@@ -20,12 +18,7 @@ struct Root: View {
     var body: some View {
         Group {
             if isReady {
-                Panes(pocket).id(pocket.session)
-                    .overlay {
-                        // The tabs would show for a moment before a page that stands above them hides them.
-                        if !isSettled { Color(.systemBackground).ignoresSafeArea() }
-                    }
-                    .task { isSettled = true }
+                Stack(pocket).id(pocket.session)
             } else if let trouble = pocket.trouble {
                 // Without the account it would look as if everything was lost.
                 ContentUnavailableView {
@@ -44,7 +37,7 @@ struct Root: View {
             switch sheet {
             case .settings: SettingsScreen()
             case .signIn: SignInSheet()
-            case .picker: PickerScreen()
+            case .picture(let media): PictureSheet(media)
             }
         }
         .fullScreenCover(isPresented: $showsWelcome) {
@@ -59,6 +52,7 @@ struct Root: View {
             Text(stage.trouble ?? "")
         }
         .environment(stage)
+        .environment(\.openURL, OpenURLAction { [stage] in stage.follow($0) })
         .sensoryFeedback(.selection, trigger: stage.ticks)
         .onOpenURL { url in
             showsWelcome = false
@@ -70,7 +64,7 @@ struct Root: View {
             if phase == .background, isReady { pocket.place = stage.record }
         }
         .task(id: attempt) { await begin() }
-        .task(id: isReady ? stage.record : nil) {
+        .task(id: isReady ? stage.path : nil) {
             guard isReady, (try? await Task.sleep(for: .seconds(2))) != nil else { return }
             pocket.place = stage.record
         }
@@ -79,18 +73,18 @@ struct Root: View {
     private func begin() async {
         guard !isReady, await pocket.ready() else { return }
         #if DEBUG
-            if let link = Demo.link { stage.open(link) }
+            if let link = Demo.link { stage.go(to: link) }
         #endif
         stage.restore(pocket.place)
         // It is kept again once it was shown for a while. A page that ends the app would end every start.
         pocket.place = nil
-        let isAtStart = stage.path(stage.pane).isEmpty
+        let isAtStart = stage.path.isEmpty
         let isNew = pocket.account == nil && pocket.pinned.isEmpty && pocket.visited.isEmpty
         // In one step, so nothing else is seen before the welcome.
         var change = Transaction()
         change.disablesAnimations = true
         withTransaction(change) {
-            (isReady, isSettled) = (true, isAtStart)
+            isReady = true
             showsWelcome = isNew && !isWelcomed && isAtStart
         }
         await pocket.completeAccount()
@@ -122,8 +116,8 @@ enum Appearance: String, CaseIterable {
     }
 }
 
-// The tabs of one account.
-private struct Panes: View {
+// Everything one account opens, one page on top of the other.
+private struct Stack: View {
     @Environment(Pocket.self) private var pocket
     @Environment(Stage.self) private var stage
     @Environment(\.scenePhase) private var phase
@@ -137,16 +131,12 @@ private struct Panes: View {
 
     var body: some View {
         @Bindable var stage = stage
-        TabView(selection: $stage.pane) {
-            Tab("Inbox", systemImage: "tray", value: Pane.inbox) { stack(.inbox) { InboxScreen() } }
-                .badge(inbox.unread.count)
-            Tab("Projects", systemImage: "folder", value: Pane.projects) { stack(.projects) { ProjectsScreen() } }
-            Tab(value: Pane.search, role: .search) { stack(.search) { SearchScreen(pocket, library) } }
+        NavigationStack(path: $stage.path) {
+            HomeScreen(pocket, library).navigationDestination(for: Route.self, destination: page)
         }
-        .tabBarMinimizeBehavior(.onScrollDown)
         .environment(inbox)
         .environment(library)
-        .task { inbox.start() }
+        .task { begin() }
         .onChange(of: Set(pocket.pinned)) { old, new in if !new.isSubset(of: old) { inbox.reload() } }
         .onChange(of: pocket.renewals) { inbox.reload() }
         .onChange(of: pocket.choices) {
@@ -158,15 +148,25 @@ private struct Panes: View {
         .onChange(of: phase) { if phase == .active { inbox.refreshIfStale() } }
     }
 
-    private func stack(_ pane: Pane, @ViewBuilder _ root: @escaping () -> some View) -> some View {
-        NavigationStack(path: Binding(get: { stage.path(pane) }, set: { stage.setPath($0, of: pane) })) {
-            root().navigationDestination(for: Route.self) { route in
-                switch route {
-                case .project(let project): ProjectScreen(project, in: pocket, library: library).id(project)
-                case .pull(let id): ReaderScreen(id, in: pocket).id(id)
-                case .repositories: RepositoriesScreen()
-                }
-            }
+    private func begin() {
+        inbox.start()
+        // Here already when the projects are opened, and for what is searched.
+        library.start()
+        let reading = pocket.reading
+        ReviewImages.shared.files = nil
+        if pocket.account != nil { ReviewImages.shared.files = { try await reading.data($0) } }
+    }
+
+    @ViewBuilder private func page(_ route: Route) -> some View {
+        switch route {
+        case .project(let project): ProjectScreen(project, in: pocket, library: library).id(project)
+        case .pull(let id): ReaderScreen(id, in: pocket).id(id)
+        case .projects: ProjectsScreen(pocket, library)
+        case .diff(let source): ReaderScreen(source, in: pocket).id(source)
+        case .file(let place): FileScreen(place, in: pocket).id(place)
+        case .person(let login): PersonScreen(login, in: pocket).id(login)
+        case .history(let place): HistoryScreen(place, in: pocket).id(place)
+        case .word(let word, let project): WordScreen(word, project, in: pocket, library: library).id(route)
         }
     }
 }

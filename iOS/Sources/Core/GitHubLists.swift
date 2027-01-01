@@ -94,13 +94,7 @@ extension GitHub {
             }
             \(Self.row)
             """
-        let states: [String] =
-            switch filter {
-            case .all: ["OPEN", "MERGED", "CLOSED"]
-            case .open: ["OPEN"]
-            case .merged: ["MERGED"]
-            case .closed: ["CLOSED"]
-            }
+        let states = filter == .open ? ["OPEN"] : ["MERGED", "CLOSED"]
         let answer = try await ask(
             Data.self, query,
             Variables(owner: project.owner, name: project.name, states: states, after: cursor))
@@ -142,7 +136,7 @@ extension GitHub {
         return try await ask([String: Results?].self, Self.searches(["a"], first: 30), texts)["a"]??.pulls ?? []
     }
 
-    private static func searches(_ names: [String], first: Int) -> String {
+    static func searches(_ names: [String], first: Int) -> String {
         """
         query Lists(\(names.map { "$\($0): String!" }.joined(separator: ", "))) {
         \(names.map {
@@ -159,6 +153,8 @@ extension GitHub {
           baseRefName baseRefOid headRefName headRefOid totalCommentsCount reviewDecision
           repository { nameWithOwner }
           author { login avatarUrl }
+          commits { totalCount }
+          latestOpinionatedReviews(first: 10) { nodes { state submittedAt author { login avatarUrl } } }
           statusCheckRollup { state }
         }
         """
@@ -202,7 +198,37 @@ extension GitHub {
 
     struct Row: Decodable {
         struct Holder: Decodable { let nameWithOwner: String }
-        struct Rollup: Decodable { let state: String? }
+        struct Count: Decodable { let totalCount: Int? }
+        struct Reviews: Decodable {
+            struct Entry: Decodable {
+                let state: String
+                let submittedAt: Date?
+                let author: User?
+            }
+            let nodes: [Lenient<Entry>]?
+
+            var reviewers: [Reviewer] {
+                let entries = (nodes ?? []).compactMap(\.value)
+                    .sorted { $0.submittedAt ?? .distantPast < $1.submittedAt ?? .distantPast }
+                return entries.compactMap { entry in
+                    guard let verdict = Verdict(state: entry.state), verdict != .dismissed else { return nil }
+                    return Reviewer(
+                        name: entry.author?.login ?? "ghost", avatar: entry.author?.avatar, verdict: verdict)
+                }
+            }
+        }
+        struct Rollup: Decodable {
+            let state: String?
+
+            var checks: Checks? {
+                switch state {
+                case "SUCCESS": .passing
+                case "ERROR", "FAILURE": .failing
+                case "PENDING", "EXPECTED": .pending
+                default: nil
+                }
+            }
+        }
         let number: Int
         let title, state: String
         let isDraft: Bool?
@@ -212,6 +238,8 @@ extension GitHub {
         let reviewDecision: String?
         let repository: Holder?
         let author: User?
+        let commits: Count?
+        let latestOpinionatedReviews: Reviews?
         let statusCheckRollup: Rollup?
 
         var project: Project? { repository.flatMap { Project($0.nameWithOwner) } }
@@ -222,13 +250,6 @@ extension GitHub {
                 case "MERGED": .merged
                 case "CLOSED": .closed
                 default: isDraft == true ? .draft : .open
-                }
-            let checks: Checks? =
-                switch statusCheckRollup?.state {
-                case "SUCCESS": .passing
-                case "ERROR", "FAILURE": .failing
-                case "PENDING", "EXPECTED": .pending
-                default: nil
                 }
             let decision: Decision? =
                 switch reviewDecision {
@@ -242,7 +263,8 @@ extension GitHub {
                 author: author?.login ?? "ghost", avatar: author?.avatar, state: status, updated: updatedAt,
                 base: baseRefOid ?? "", head: headRefOid ?? "", baseBranch: baseRefName ?? "",
                 headBranch: headRefName ?? "", additions: additions, deletions: deletions, fileCount: changedFiles,
-                commentCount: totalCommentsCount, checks: checks, decision: decision)
+                commentCount: totalCommentsCount, checks: statusCheckRollup?.checks, decision: decision,
+                reviewers: latestOpinionatedReviews?.reviewers, commitCount: commits?.totalCount)
         }
     }
 
@@ -287,3 +309,5 @@ extension GitHub {
         }
     }
 }
+
+extension GitHub.Lenient: Sendable where Value: Sendable {}

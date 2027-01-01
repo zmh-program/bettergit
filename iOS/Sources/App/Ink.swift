@@ -22,6 +22,9 @@ struct Ink: Sendable {
     let spans: [Span]
     var marks: [Range<Int>] = []
     var isDiscussed = false
+    // What was looked for, and the one of them that the page went to.
+    var finds: [Range<Int>] = []
+    var find: Range<Int>?
 
     var number: Int? { kind == .deletion ? old : new }
 
@@ -85,6 +88,20 @@ struct Ink: Sendable {
             }
         }
         return (text, isPlain, false)
+    }
+
+    // The name that a place in the line belongs to.
+    func word(at index: Int) -> String? {
+        let units = Array(text.utf16.prefix(cut ?? count))
+        func isName(_ index: Int) -> Bool {
+            guard let unit = units[safe: index] else { return false }
+            return (48...57).contains(unit) || (97...122).contains(unit | 32) || unit == 95 || unit == 36 || unit > 127
+        }
+        guard let middle = [index, index - 1].first(where: isName) else { return nil }
+        let first = (0..<middle).reversed().prefix(while: isName).last ?? middle
+        let last = (middle..<units.count).prefix(while: isName).last ?? middle
+        let word = String(decoding: units[first...last], as: UTF16.self)
+        return word.count > 1 && word.contains(where: \.isLetter) ? word : nil
     }
 
     // How many spaces make one level in a file, which is what most of its lines are a multiple of.
@@ -284,6 +301,20 @@ struct Setting: Equatable, Sendable {
         return hump ?? end
     }
 
+    // The character at a point of a line that is set.
+    func index(at point: CGPoint, of ink: Ink, breaks: [Int]) -> Int? {
+        let row = point.y < leading ? 0 : min(Int((point.y - leading) / tight) + 1, breaks.count)
+        let (start, end) = (row == 0 ? ink.indent : breaks[row - 1], breaks[safe: row] ?? ink.count)
+        let x = point.x - self.start(of: ink) - (row == 0 ? 0 : step)
+        guard end > start, x > -advance else { return nil }
+        if ink.isPlain { return start + Int(max(x, 0) / advance) < end ? start + Int(max(x, 0) / advance) : nil }
+        let units = Array(ink.text.utf16)[start..<end]
+        let line = CTLineCreateWithAttributedString(
+            NSAttributedString(string: String(decoding: units, as: UTF16.self), attributes: [.font: font]))
+        guard x < CTLineGetTypographicBounds(line, nil, nil, nil) else { return nil }
+        return start + CTLineGetStringIndexForPosition(line, CGPoint(x: x, y: 0))
+    }
+
     func draw(_ ink: Ink, breaks: [Int], in context: CGContext) {
         let font = self.font
         let tint: UIColor =
@@ -326,7 +357,7 @@ struct Setting: Equatable, Sendable {
         let typesetter = CTTypesetterCreateWithAttributedString(string)
         let first = start(of: ink)
         let plate = (ink.kind == .deletion ? Theme.removedMark : Theme.addedMark).cgColor
-        func mark(_ from: CGFloat, _ to: CGFloat, _ top: CGFloat, _ height: CGFloat) {
+        func mark(_ from: CGFloat, _ to: CGFloat, _ top: CGFloat, _ height: CGFloat, _ plate: CGColor) {
             guard to > from else { return }
             context.addPath(
                 CGPath(
@@ -340,7 +371,7 @@ struct Setting: Equatable, Sendable {
             let scale = (first - gutter) / CGFloat(max(ink.indent, 1))
             mark(
                 gutter + CGFloat(range.lowerBound) * scale, gutter + CGFloat(min(range.upperBound, ink.indent)) * scale,
-                0, leading)
+                0, leading, plate)
         }
         let units = ink.marks.isEmpty ? [] : Array(ink.text.utf16)
         // Blanks around a mark are only shown when nothing else changed.
@@ -363,7 +394,15 @@ struct Setting: Equatable, Sendable {
                     mark(
                         x + CTLineGetOffsetForStringIndex(line, part.lowerBound, nil),
                         min(x + CTLineGetOffsetForStringIndex(line, part.upperBound, nil), width - 2),
-                        top, row == 0 ? leading : tight)
+                        top, row == 0 ? leading : tight, plate)
+                }
+                for range in ink.finds {
+                    let part = range.clamped(to: start..<end)
+                    guard !part.isEmpty else { continue }
+                    mark(
+                        x + CTLineGetOffsetForStringIndex(line, part.lowerBound, nil),
+                        x + CTLineGetOffsetForStringIndex(line, part.upperBound, nil),
+                        top, row == 0 ? leading : tight, (range == ink.find ? Theme.found : Theme.finds).cgColor)
                 }
                 context.textPosition = CGPoint(x: x, y: top + baseline - (row == 0 ? 0 : (leading - tight) / 2))
                 CTLineDraw(line, context)

@@ -63,6 +63,8 @@ enum Part: Int, CaseIterable, Comparable, Sendable {
 struct Talk: Hashable, Sendable, Identifiable {
     let comments: [ReviewComment]
     var id: String { comments[0].id }
+    // Whatever it was about is settled, so it only takes a line until somebody wants to read it.
+    var isResolved: Bool { comments[0].isResolved == true }
 
     static func threads(_ comments: [ReviewComment]) -> [Talk] {
         let known = Set(comments.map(\.id))
@@ -106,6 +108,7 @@ enum Row: Hashable, Sendable {
     case gap(Int)
     case talk(Int)
     case note(String)
+    case picture
 }
 
 // A changed file, prepared for reading.
@@ -215,8 +218,12 @@ struct Leaf: Sendable, Identifiable {
             if file.additions + file.deletions > 0 {
                 rows.append(.note("GitHub leaves out this change because of its size."))
             } else if file.patch == nil, file.status != .renamed, file.status != .copied {
-                rows.append(.note("There is no text to show for this file."))
-                isBlank = true
+                if file.status != .removed, FileKind(file.path) == .picture {
+                    rows.append(.picture)
+                } else {
+                    rows.append(.note("There is no text to show for this file."))
+                    isBlank = true
+                }
             }
         } else if annotated.incomplete {
             rows.append(.note("GitHub returned only a part of this change."))
@@ -287,9 +294,12 @@ struct Leaf: Sendable, Identifiable {
         switch row {
         case .line(let index): inks[safe: index]
         case .source(let number): source?[safe: number - 1]
-        case .gap, .talk, .note: nil
+        case .gap, .talk, .note, .picture: nil
         }
     }
+
+    // The place of a line among the inks, which finding something in them gives.
+    func row(ofInk index: Int) -> Int? { rows().firstIndex(of: .line(index)) }
 
     // The line of the new file that a row stands for, or comes before. A file that is gone only has old ones.
     func number(_ row: Row) -> Int? {
@@ -301,7 +311,7 @@ struct Leaf: Sendable, Identifiable {
             let first = talks[index].comments[0]
             guard first.isLeft else { return first.line }
             return inks.firstIndex { $0.old != nil && $0.old == first.line }.flatMap { number(.line($0)) }
-        case .note: return nil
+        case .note, .picture: return nil
         }
     }
 
@@ -327,38 +337,45 @@ struct Leaf: Sendable, Identifiable {
     }
 }
 
-// A review, prepared for reading from the first line to the last.
+// What there is to read, prepared from the first line to the last.
 struct Folio: Sendable {
-    let pull: Pull
     let leaves: [Leaf]
     let talks: [Talk]
-    let verdicts: [ReviewComment]
+    let reviewers: [Reviewer]
     let warnings: [String]
     let digits: Int
-    // Tells whether another review reads the same.
+    // Tells whether another version reads the same.
     let edition: Int
 
-    @concurrent static func make(_ review: Review) async -> Folio {
+    @concurrent static func make(_ content: Manuscript, _ project: Project) async -> Folio {
+        // What people wrote is parsed here as well, so a page that runs along never waits for it.
+        let home = Markdown.Home(project: project)
+        for comment in content.files.flatMap({ $0.comments.values.joined() }) + content.discussion where comment.hasText
+        {
+            _ = Markdown(comment.body, home)
+        }
         let leaves = await withTaskGroup(of: (Int, Leaf).self) { group in
-            for (index, file) in review.files.enumerated() {
+            for (index, file) in content.files.enumerated() {
                 group.addTask { (index, Leaf(file)) }
             }
-            var leaves = [Leaf?](repeating: nil, count: review.files.count)
+            var leaves = [Leaf?](repeating: nil, count: content.files.count)
             for await (index, leaf) in group { leaves[index] = leaf }
             return leaves.compactMap { $0 }
         }
-        return Folio(review, leaves)
+        return Folio(content, leaves)
     }
 
-    private init(_ review: Review, _ leaves: [Leaf]) {
-        pull = review.pull
-        warnings = review.warnings
-        let said = review.discussion.filter { $0.hasText || $0.verdict != nil }
+    private init(_ content: Manuscript, _ leaves: [Leaf]) {
+        warnings = content.warnings
+        let said = content.discussion.filter { $0.hasText || $0.verdict != nil }
         talks = Talk.threads(said)
         // What each reviewer came to last. A review that was dismissed no longer counts.
         let reviews = said.filter { $0.verdict != nil }.sorted { $0.date < $1.date }
-        verdicts = Dictionary(reviews.map { ($0.author, $0) }) { $1 }.values
-            .filter { $0.verdict != .dismissed }.sorted { $0.date < $1.date }
+        reviewers = Dictionary(reviews.map { ($0.author, $0) }) { $1 }.values.sorted { $0.date < $1.date }
+            .compactMap { review in
+                guard let verdict = review.verdict, verdict != .dismissed else { return nil }
+                return Reviewer(name: review.author, avatar: review.avatar, verdict: verdict)
+            }
         digits = leaves.map(\.digits).max() ?? 1
         let hasCode = leaves.contains { $0.part == .code }
         self.leaves = leaves.enumerated()
@@ -366,17 +383,17 @@ struct Folio: Sendable {
             .map { _, leaf in
                 var leaf = leaf
                 // What a tool wrote opens folded, and so do tests that come after code and files without text. A thread
-                // keeps a file open.
+                // that is not settled keeps a file open.
                 leaf.isFolded =
-                    leaf.talks.isEmpty
+                    leaf.talks.allSatisfy(\.isResolved)
                     && (leaf.part >= .generated || (leaf.part == .tests && hasCode) || leaf.isBlank)
                 return leaf
             }
         var hasher = Hasher()
-        hasher.combine(review.pull)
-        hasher.combine(review.warnings)
-        hasher.combine(review.discussion)
-        for file in review.files {
+        hasher.combine(content.revision)
+        hasher.combine(content.warnings)
+        hasher.combine(content.discussion)
+        for file in content.files {
             hasher.combine(file.file)
             hasher.combine(file.lines.count)
             hasher.combine(file.incomplete)

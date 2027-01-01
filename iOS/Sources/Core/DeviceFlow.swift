@@ -21,12 +21,16 @@ struct DeviceFlow: Sendable {
 
     enum Failure: Error, LocalizedError, Equatable {
         case expired, denied, unavailable
+        // What is wrong with the app itself.
+        case disabled, unknown
 
         var errorDescription: String? {
             switch self {
             case .expired: "This code has expired. Get a new one to continue."
             case .denied: "The request was cancelled on GitHub. Get a new code to try again."
             case .unavailable: "GitHub doesn’t offer this sign-in right now. Use a token instead."
+            case .disabled: "Device Flow is off for this app. Turn on “Enable Device Flow” in its settings on GitHub."
+            case .unknown: "GitHub doesn’t know this app. Check its link or Client ID."
             }
         }
     }
@@ -38,28 +42,17 @@ struct DeviceFlow: Sendable {
     var now: @Sendable () -> Date = { .now }
     var sleep: @Sendable (TimeInterval) async throws -> Void = { try await Task.sleep(for: .seconds($0)) }
 
-    // nil until the app is registered.
-    static let registered: DeviceFlow? = {
-        let client = setting("GitHubClientID")
-        return client.isEmpty ? nil : DeviceFlow(client: client)
-    }()
-
-    // Where the person chooses which repositories the app may read. It sees private ones only after that.
-    static let installation = installation(of: setting("GitHubAppSlug"))
-
-    static func installation(of slug: String) -> URL? {
-        guard slug.wholeMatch(of: /[A-Za-z0-9\-]+/) != nil else { return nil }
-        return URL(string: "https://github.com/apps/\(slug)/installations/new")
-    }
-
-    private static func setting(_ key: String) -> String {
-        Bundle.main.object(forInfoDictionaryKey: key) as? String ?? ""
-    }
-
     func code() async throws -> Code {
         let asked = now()
-        let answer = try await ask("device/code", [:])
-        guard answer.error == nil, let user = answer.userCode, let device = answer.deviceCode,
+        let answer: Answer
+        do { answer = try await ask("device/code", [:]) } catch ReaderError.missing { throw Failure.unknown }
+        switch answer.error {
+        case nil: break
+        case "device_flow_disabled": throw Failure.disabled
+        case "incorrect_client_credentials": throw Failure.unknown
+        default: throw Failure.unavailable
+        }
+        guard let user = answer.userCode, let device = answer.deviceCode,
             let page = answer.verificationUri.flatMap(URL.init), page.scheme == "https", page.host() == "github.com"
         else { throw Failure.unavailable }
         return Code(
@@ -97,7 +90,11 @@ struct DeviceFlow: Sendable {
 
     // What it takes works once. GitHub hands out another with the new token.
     func renewed(_ refresh: String) async throws -> Grant {
-        let answer = try await ask("oauth/access_token", ["grant_type": "refresh_token", "refresh_token": refresh])
+        let answer: Answer
+        // An app that is gone renews nothing either.
+        do {
+            answer = try await ask("oauth/access_token", ["grant_type": "refresh_token", "refresh_token": refresh])
+        } catch ReaderError.missing { throw ReaderError.rejected }
         guard answer.error == nil else { throw ReaderError.rejected }
         return try answer.grant(now())
     }

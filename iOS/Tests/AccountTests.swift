@@ -127,7 +127,7 @@ private enum Earlier {
                     && !saved.isLoading
             }
             saved.remember(file: "App.swift", line: 9)
-            list.show(.open)
+            list.start(.past)
             await inbox.refresh()
 
             #expect(pocket.knownPulls.isEmpty && pocket.recentPulls.isEmpty && pocket.ledger.records.isEmpty)
@@ -198,7 +198,8 @@ private enum Earlier {
             #expect(await pocket.ready())
             pocket.pin(secondRepo)
             pocket.learn([Repository(project: secondRepo, isPrivate: true)])
-            pocket.setFilter(.open, of: secondRepo)
+            // An earlier version kept a filter for each project.
+            phone.defaults.set([secondRepo.id: "open"], forKey: "filters.one")
             pocket.place = Data("here".utf8)
             try await ReviewModel(example(1).id, in: pocket).settle()
             #expect(await pocket.savedBytes() > 0)

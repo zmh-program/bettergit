@@ -100,8 +100,7 @@ extension Edition {
 extension Reading {
     // The same that a reader would have saved, without a trace of having been opened.
     fileprivate func download(_ id: PullID) async throws {
-        let metadata = try await service.pull(id)
-        let next = try await fetch(id, previous: await cached(id), metadata: metadata)
+        guard let next = try await fetch(id, previous: await cached(id)) else { return }
         try Task.checkCancellation()
         try await disk.save(next, key: Self.reviewKey(id), scope: scope)
     }

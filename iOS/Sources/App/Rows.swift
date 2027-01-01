@@ -22,9 +22,9 @@ struct PullRow: View {
             Circle().fill(.tint).frame(width: min(dot, 14), height: min(dot, 14)).opacity(isUnread ? 1 : 0)
                 .alignmentGuide(.firstTextBaseline) { [middle] in $0.height / 2 + middle }
             VStack(alignment: .leading, spacing: 4) {
-                heading.font(.footnote).foregroundStyle(.secondary)
+                heading.font(.footnote).foregroundStyle(Color.muted)
                 Title(text: pull.title, breaksCode: true).fontWeight(isUnread ? .semibold : .regular).lines(2)
-                footer.font(.footnote).foregroundStyle(.secondary).padding(.top, 2)
+                footer.font(.footnote).foregroundStyle(Color.muted).padding(.top, 2)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -34,20 +34,23 @@ struct PullRow: View {
 
     @ViewBuilder private var heading: some View {
         let name = Text(verbatim: "\(place.map { "\($0) " } ?? "")#\(pull.id.number)").monospacedDigit()
-        let mark = MarkView(pull.state).foregroundStyle(pull.state.color)
-        if size.isAccessibilitySize {
-            Flow(spacing: 8) {
-                mark
-                name
-                TimeLabel(date: pull.updated)
-            }
-        } else {
-            HStack(spacing: 6) {
+        let mark = StandingMark(pull: pull).foregroundStyle(pull.color)
+        // What the reader made of it stands in the corner, so nothing else does.
+        HStack(alignment: size.isAccessibilitySize ? .firstTextBaseline : .center, spacing: 6) {
+            if size.isAccessibilitySize {
+                Flow(spacing: 8) {
+                    mark
+                    name
+                    TimeLabel(date: pull.updated)
+                }
+            } else {
                 mark
                 name.lineLimit(1).truncationMode(.middle)
-                Spacer(minLength: 8)
+                Text(verbatim: "·").accessibilityHidden(true)
                 TimeLabel(date: pull.updated)
             }
+            Spacer(minLength: 2)
+            RemarkCorner(id: pull.id).alignmentGuide(.firstTextBaseline) { [middle] in $0.height / 2 + middle }
         }
     }
 
@@ -100,7 +103,7 @@ struct PullRow: View {
         }
         if let count = pull.commentCount, count > 0 {
             Flow(spacing: 4) {
-                Count(value: count, symbol: Symbol.comment)
+                Count(value: count, symbol: Icon.comment)
                 if news > 0 { Text("· \(news.grouped) new").foregroundStyle(.tint).monospacedDigit() }
             }
             .whole()
@@ -114,8 +117,10 @@ struct PullRow: View {
     }
 
     private var spoken: String {
+        let remark = pocket.remark(on: pull.id)
         var parts = [
-            isUnread ? "Unread" : nil, pull.title.replacing("`", with: ""), pull.state.title,
+            isUnread ? "Unread" : nil, pull.title.replacing("`", with: ""), remark == .empty ? nil : remark.title,
+            pull.standing,
             "\(place ?? "") number \(pull.id.number)".trimmingCharacters(in: .whitespaces), "by \(pull.author)",
             pull.checks?.title, pull.decision?.title,
         ]
@@ -137,29 +142,28 @@ struct PullLink: View {
     var canBeDone = false
     @Environment(Pocket.self) private var pocket
     @Environment(Stage.self) private var stage
+    @Environment(\.openURL) private var openURL
 
     var body: some View {
-        NavigationLink(value: Route.pull(pull.id)) { PullRow(pull: pull, place: place) }
-            .navigationLinkIndicatorVisibility(.hidden)
-            .listRowInsets(EdgeInsets(top: 12, leading: 16, bottom: 12, trailing: 16))
-            // The line begins where the text does.
-            .alignmentGuide(.listRowSeparatorLeading) { _ in 16 }
-            .alignmentGuide(.listRowSeparatorTrailing) { $0.width + 16 }
+        RowLink(route: .pull(pull.id), room: 12) { PullRow(pull: pull, place: place) }
+            .line(from: 32)
             .swipeActions(edge: .leading) { read.tint(.accentColor) }
             .swipeActions(edge: .trailing) { if canBeDone { done.tint(.green) } }
             .contextMenu {
-                Section {
+                ControlGroup {
                     read
                     if canBeDone { done }
                 }
+                RemarkChoice(id: pull.id)
                 Section {
-                    Link(destination: pull.id.url) { Label("Open on GitHub", systemImage: "arrow.up.right") }
-                    ShareLink(item: pull.id.url)
-                    CopyLink(url: pull.id.url)
+                    if Person.isKnown(pull.author) {
+                        Button(pull.author, systemImage: "person.crop.circle") { openURL(Person.url(pull.author)) }
+                    }
+                    if place != nil {
+                        Button(pull.id.project.name, systemImage: "folder") { stage.open(.project(pull.id.project)) }
+                    }
                 }
-                if place != nil {
-                    Button("Go to Project", systemImage: "folder") { stage.open(.project(pull.id.project)) }
-                }
+                WebActions(url: pull.id.url)
             }
     }
 
@@ -201,17 +205,26 @@ struct SectionTitle: View {
     var body: some View {
         // One text, so the count stays with the last word when the title takes two lines.
         let number = count.map { "\u{2002}\($0.grouped)" + (isCut ? "+" : "") } ?? ""
-        let detail = Text(verbatim: number).fontWeight(.regular).foregroundStyle(Color.secondary).monospacedDigit()
+        let detail = Text(verbatim: number).fontWeight(.regular).foregroundStyle(Color.muted).monospacedDigit()
         Text("\(Text(verbatim: title).foregroundStyle(Color.primary))\(detail)")
             .font(.headline).accessibilityAddTraits(.isHeader)
     }
+}
 
-    // On top of the rows that pass under it.
+extension View {
+    // The title of a section, on top of the rows that pass under it.
     func pinned() -> some View {
         frame(maxWidth: .infinity, alignment: .leading)
             .padding(EdgeInsets(top: 12, leading: 16, bottom: 6, trailing: 16))
             .background(Color(.systemBackground))
             .listRowInsets(EdgeInsets())
+    }
+}
+
+// Stands before the first title of a list, which the system keeps away from the bar otherwise.
+struct PageTop: View {
+    var body: some View {
+        Color.clear.frame(height: 0).listRowInsets(EdgeInsets()).listRowSeparator(.hidden).accessibilityHidden(true)
     }
 }
 
@@ -279,6 +292,11 @@ struct NoResults: View {
 extension EnvironmentValues { @Entry fileprivate(set) var pageHeight: CGFloat = 0 }
 
 extension View {
+    // A list that is the page itself. The titles of its sections bring the room above them along.
+    func plainPage() -> some View {
+        listStyle(.plain).listSectionSpacing(0).environment(\.defaultMinListRowHeight, 0).hidesUnderBar().measuresPage()
+    }
+
     // Bars that come and go don't change what counts as the height.
     func measuresPage() -> some View { modifier(PageMeasure()) }
 }
@@ -303,6 +321,50 @@ extension Sequence<Pull> {
         let names = Dictionary(grouping: projects) { $0.name.lowercased() }
         return Dictionary(
             uniqueKeysWithValues: projects.map { ($0, names[$0.name.lowercased()]?.count == 1 ? $0.name : $0.slug) })
+    }
+}
+
+// Where a pull request stands, or an issue.
+struct StandingMark: View {
+    let pull: Pull
+
+    var body: some View {
+        if let issue = pull.issue {
+            Image(systemName: issue.symbol).accessibilityHidden(true)
+        } else {
+            MarkView(pull.state)
+        }
+    }
+}
+
+extension Pull {
+    var standing: String { issue?.title ?? state.title }
+    var color: Color { issue?.color ?? state.color }
+}
+
+extension IssueState {
+    fileprivate var symbol: String {
+        switch self {
+        case .open: "smallcircle.filled.circle"
+        case .done: "checkmark.circle"
+        case .dropped: "slash.circle"
+        }
+    }
+
+    fileprivate var title: String {
+        switch self {
+        case .open: "Open Issue"
+        case .done: "Closed Issue"
+        case .dropped: "Not Planned"
+        }
+    }
+
+    fileprivate var color: Color {
+        switch self {
+        case .open: PullState.open.color
+        case .done: PullState.merged.color
+        case .dropped: .secondary
+        }
     }
 }
 

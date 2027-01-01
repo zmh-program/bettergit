@@ -4,6 +4,14 @@ enum Annotation {
     static func review(
         _ pull: Pull, files: [ChangedFile], comments: [ReviewComment], warnings: [String]
     ) throws -> Review {
+        Review(
+            pull: pull,
+            content: try content(pull.revision, files: files, comments: comments, warnings: warnings))
+    }
+
+    static func content(
+        _ revision: String, files: [ChangedFile], comments: [ReviewComment] = [], warnings: [String]
+    ) throws -> Manuscript {
         try Task.checkCancellation()
         var budget = Budget()
         var patches: [Patch] = []
@@ -85,7 +93,7 @@ enum Annotation {
         let annotated = zip(files, patches).map { file, patch in
             AnnotatedFile(file: file, lines: patch.lines, comments: patch.comments, incomplete: patch.incomplete)
         }
-        return Review(pull: pull, files: annotated, discussion: discussion, warnings: warnings)
+        return Manuscript(revision: revision, files: annotated, discussion: discussion, warnings: warnings)
     }
 
     private struct Position: Hashable {

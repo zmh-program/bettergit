@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 extension View {
     // The one thing to do on a page.
@@ -6,56 +7,42 @@ extension View {
 }
 
 extension View {
-    // Hides what scrolls under a bar. The system fades or blurs it there, and large letters can still be read. Where it
-    // blurs, it also keeps the bar in the old colours after a change between light and dark.
-    func hidesUnderBar(_ color: UIColor = .systemBackground, edges: Edge.Set = .top) -> some View {
-        modifier(BarGround(color: color, edges: edges))
-    }
+    // Hides what scrolls under the bar at the top. The system fades or blurs it there, and large letters can still be
+    // read. Where it blurs, it also keeps the bar in the old colours after a change between light and dark. Just below
+    // the bar it fades, as a card that is cut off there would look square. At the bottom nothing stands but a few
+    // buttons, so the page goes on behind them to the end of the screen.
+    func hidesUnderBar(_ color: UIColor = .systemBackground) -> some View { modifier(BarGround(color: color)) }
 }
 
 private struct BarGround: ViewModifier {
     let color: UIColor
-    let edges: Edge.Set
-    @State private var isPassed = false
+    // How much of the fade there is. It comes with the first points, so nothing changes at once.
+    @State private var depth: CGFloat = 0
+
+    private static let fade: CGFloat = 16
 
     func body(content: Content) -> some View {
         content
-            .scrollEdgeEffectHidden(for: edges)
-            // A large title scrolls as well, and until it is gone nothing else is under the bar.
-            .onScrollGeometryChange(for: Bool.self) {
-                $0.contentOffset.y + $0.contentInsets.top > 0.5
+            .scrollEdgeEffectHidden(for: [.top, .bottom])
+            // At rest the bar has the colour of the page, which shows a pull to refresh.
+            .onScrollGeometryChange(for: CGFloat.self) {
+                let passed = $0.contentOffset.y + $0.contentInsets.top
+                return passed > 0.5 ? min(passed / Self.fade, 1) : 0
             } action: {
-                isPassed = $1
+                depth = $1
             }
-            .overlay(alignment: .top) { ground(.top).opacity(isPassed ? 1 : 0) }
-            .overlay(alignment: .bottom) { if edges.contains(.bottom) { ground(.bottom) } }
-    }
-
-    private func ground(_ edge: Edge.Set) -> some View {
-        // It goes on behind the keyboard, where a field for the search can stand as well.
-        Color.clear.frame(height: 0).background { Color(color).ignoresSafeArea(edges: edge) }.allowsHitTesting(false)
-    }
-}
-
-extension View {
-    // The field is there when the page opens, and scrolls away with the list. The system would hide it from the start.
-    func searchesBelowTitle(_ text: Binding<String>, prompt: String) -> some View {
-        modifier(SearchBelowTitle(text: text, prompt: prompt))
-    }
-}
-
-private struct SearchBelowTitle: ViewModifier {
-    @Binding var text: String
-    let prompt: String
-    @State private var isMoved = false
-
-    func body(content: Content) -> some View {
-        content
-            .searchable(
-                text: $text, placement: .navigationBarDrawer(displayMode: isMoved ? .automatic : .always),
-                prompt: prompt
-            )
-            .onScrollPhaseChange { if $1 != .idle { isMoved = true } }
+            .overlay(alignment: .top) {
+                VStack(spacing: 0) {
+                    Color.clear.frame(height: 0).background { Color(color).ignoresSafeArea(edges: .top) }
+                        .opacity(depth > 0 ? 1 : 0)
+                    LinearGradient(
+                        colors: [1, 0.85, 0.5, 0.15, 0].map { Color(color).opacity($0) }, startPoint: .top,
+                        endPoint: .bottom
+                    )
+                    .frame(height: Self.fade).opacity(depth)
+                }
+                .allowsHitTesting(false)
+            }
     }
 }
 
@@ -66,6 +53,43 @@ private struct Prominent: ViewModifier {
         // Several lines of text would make an egg of a capsule.
         content.buttonStyle(.borderedProminent).tint(Color.filled)
             .buttonBorderShape(size.isAccessibilitySize ? .roundedRectangle(radius: 28) : .capsule)
+    }
+}
+
+extension View {
+    // A finger reaches it from further away than it is large.
+    func reachable(_ distance: CGFloat = 12) -> some View {
+        padding(distance).contentShape(.rect).padding(-distance)
+    }
+}
+
+// Something to press that stands in the content and not in a bar.
+struct Pressable: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label.opacity(configuration.isPressed ? 0.5 : 1)
+            .animation(configuration.isPressed ? nil : .easeOut(duration: 0.25), value: configuration.isPressed)
+    }
+}
+
+// Whoever is named somewhere is one tap away.
+struct PersonLink<Label: View>: View {
+    let login: String
+    @ViewBuilder let label: Label
+    @Environment(\.openURL) private var openURL
+
+    var body: some View {
+        if Person.isKnown(login) {
+            Button {
+                openURL(Person.url(login))
+            } label: {
+                label.reachable()
+            }
+            .buttonStyle(Pressable())
+            .accessibilityLabel(login)
+            .accessibilityHint("Shows what they work on")
+        } else {
+            label
+        }
     }
 }
 
@@ -118,7 +142,7 @@ struct Flow: Layout {
 }
 
 // A comment is one thing that somebody said, and a thread is all that was said in one place.
-enum Symbol {
+enum Icon {
     static let comment = "bubble"
     static let thread = "bubble.left.and.bubble.right"
 }
@@ -133,6 +157,21 @@ struct Count: View {
             Text(value.grouped).monospacedDigit()
         }
         .whole()
+    }
+}
+
+// A symbol with a place of its own in front of a name. It grows with the text, but not until there is no room left for
+// the name.
+struct Glyph: View {
+    let symbol: String
+    var size: CGFloat = 14
+    var width: CGFloat = 22
+    @ScaledMetric(relativeTo: .body) private var scale: CGFloat = 1
+
+    var body: some View {
+        let scale = min(scale, 1.6)
+        Image(systemName: symbol).font(.system(size: size * scale)).frame(width: width * scale)
+            .accessibilityHidden(true)
     }
 }
 
@@ -257,16 +296,21 @@ struct Delta: View {
 
 // Shows a placeholder only when what it stands for takes a while. It goes away with the view that waited.
 struct Patience<Content: View>: View {
-    var delay = Duration.milliseconds(200)
-    @ViewBuilder let content: Content
-    @State private var isShown = false
+    private static var delay: TimeInterval { 0.2 }
+    private let content: Content
+    @State private var isShown: Bool
+
+    // One that takes the place of another goes on with its wait, so it is told when that began.
+    init(since start: Date = .now, @ViewBuilder content: () -> Content) {
+        self.content = content()
+        _isShown = State(initialValue: -start.timeIntervalSinceNow > Self.delay)
+    }
 
     var body: some View {
         content.opacity(isShown ? 1 : 0)
             .accessibilityHidden(!isShown)
             .task {
-                try? await Task.sleep(for: delay)
-                guard !Task.isCancelled else { return }
+                guard !isShown, (try? await Task.sleep(for: .seconds(Self.delay))) != nil else { return }
                 withAnimation(.easeIn(duration: 0.2)) { isShown = true }
             }
     }
@@ -318,7 +362,7 @@ struct Message: View {
             Image(systemName: symbol).font(.system(size: 44)).foregroundStyle(.secondary).padding(.bottom, 8)
                 .accessibilityHidden(true)
             Text(title).font(.title2.bold())
-            if let detail { Text(detail).font(.callout).foregroundStyle(.secondary) }
+            if let detail { Text(detail).font(.callout).foregroundStyle(Color.muted) }
             if let action { Button(action.title, action: action.run).buttonStyle(.bordered).padding(.top, 12) }
             if let other { Button(other.title, action: other.run).buttonStyle(.borderless).frame(minHeight: 44) }
         }
@@ -326,5 +370,53 @@ struct Message: View {
         .padding(.horizontal, 32)
         .padding(.vertical, 48)
         .frame(maxWidth: .infinity)
+    }
+}
+
+// The parts of a page, in its bar. The segments of the system show the title of the open part through a lens, which stays
+// behind while the bar slides along with the page, and the title is there twice.
+struct Segments<Item: Hashable>: View {
+    let items: [Item]
+    @Binding var selection: Item
+    let title: (Item) -> String
+    @State private var width: CGFloat = 1
+    @Namespace private var space
+
+    var body: some View {
+        HStack(spacing: 0) {
+            ForEach(items, id: \.self) { item in
+                let isSelected = item == selection
+                Button {
+                    selection = item
+                } label: {
+                    Text(title(item)).font(.subheadline.weight(.medium)).foregroundStyle(Color.primary).lineLimit(1)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .background {
+                            if isSelected {
+                                Capsule().fill(Color(.secondarySystemFill)).matchedGeometryEffect(id: "open", in: space)
+                            }
+                        }
+                        .contentShape(.rect)
+                }
+                .buttonStyle(.plain)
+                .accessibilityAddTraits(isSelected ? .isSelected : [])
+                .accessibilityShowsLargeContentViewer { Text(title(item)) }
+            }
+        }
+        .animation(.snappy(duration: 0.26), value: selection)
+        .padding(4)
+        .frame(minWidth: 220, idealWidth: 252, maxWidth: 264, minHeight: 44, maxHeight: 44)
+        .onGeometryChange(for: CGFloat.self, of: \.size.width) { width = $0 }
+        .glassEffect(.regular, in: .capsule)
+        // A finger can also slide from one to the next.
+        .simultaneousGesture(
+            DragGesture(minimumDistance: 6).onChanged { drag in
+                let index = Int(drag.location.x / max(width, 1) * CGFloat(items.count))
+                if let item = items[safe: min(max(index, 0), items.count - 1)], item != selection { selection = item }
+            }
+        )
+        .dynamicTypeSize(.large)
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Show")
     }
 }

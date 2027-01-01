@@ -34,6 +34,9 @@ struct PullID: Codable, Hashable, Sendable, Identifiable {
 
 enum PullState: String, Codable, Sendable { case draft, open, merged, closed }
 
+// Where an issue stands. It is read like a pull request that changes nothing.
+enum IssueState: String, Codable, Sendable { case open, done, dropped }
+
 // What the checks of the newest commit say together.
 enum Checks: String, Codable, Sendable { case passing, failing, pending }
 
@@ -41,7 +44,26 @@ enum Checks: String, Codable, Sendable { case passing, failing, pending }
 enum Decision: String, Codable, Sendable { case approved, changesRequested, reviewRequired }
 
 // What a single review came to. One that only comments has none.
-enum Verdict: String, Codable, Sendable { case approved, changesRequested, dismissed }
+enum Verdict: String, Codable, Sendable {
+    case approved, changesRequested, dismissed
+
+    init?(state: String) {
+        switch state {
+        case "APPROVED": self = .approved
+        case "CHANGES_REQUESTED": self = .changesRequested
+        case "DISMISSED": self = .dismissed
+        default: return nil
+        }
+    }
+}
+
+// Somebody who approved a pull request or asked for changes, and did not take it back.
+struct Reviewer: Codable, Hashable, Sendable, Identifiable {
+    let name: String
+    let avatar: URL?
+    let verdict: Verdict
+    var id: String { name }
+}
 
 struct Pull: Codable, Hashable, Sendable, Identifiable {
     let id: PullID
@@ -64,27 +86,24 @@ struct Pull: Codable, Hashable, Sendable, Identifiable {
     // Only the lists of a signed-in account carry these.
     var checks: Checks?
     var decision: Decision?
+    var reviewers: [Reviewer]?
+    var commitCount: Int?
+    // Issues have their numbers in the same row, so a link can lead to one.
+    var issue: IssueState?
     var revision: String { "\(base)...\(head)" }
 
     private enum CodingKeys: String, CodingKey {
         case id, title, body, author, avatar, state, updated, base, head, baseBranch, headBranch
-        case additions, deletions, fileCount, checks, decision
+        case additions, deletions, fileCount, checks, decision, reviewers, commitCount, issue
         // An earlier version saved a number without the reviews as commentCount.
         case commentCount = "commentTotal"
     }
 }
 
 enum PullFilter: String, CaseIterable, Codable, Sendable {
-    case all, open, merged, closed
+    case open, past
 
-    func includes(_ state: PullState) -> Bool {
-        switch self {
-        case .all: true
-        case .open: state == .open || state == .draft
-        case .merged: state == .merged
-        case .closed: state == .closed
-        }
-    }
+    func includes(_ state: PullState) -> Bool { (self == .open) == (state == .open || state == .draft) }
 }
 
 struct Repository: Codable, Hashable, Sendable, Identifiable {
@@ -130,6 +149,8 @@ struct ReviewComment: Codable, Hashable, Sendable, Identifiable {
     let outdated: Bool
     let url: URL?
     var verdict: Verdict?
+    // Set on the first comment of a thread, when GitHub told whether it is settled.
+    var isResolved: Bool?
 
     var hasText: Bool { !body.allSatisfy(\.isWhitespace) }
 }
@@ -148,11 +169,23 @@ struct AnnotatedFile: Sendable, Identifiable {
     var id: String { file.path }
 }
 
-struct Review: Sendable {
-    let pull: Pull
+// What there is to read, whether it is a pull request, a commit or what came since the last visit.
+struct Manuscript: Sendable {
+    // Names the version of it, so a place in it is only kept for the same one.
+    let revision: String
     let files: [AnnotatedFile]
     let discussion: [ReviewComment]
     let warnings: [String]
+}
+
+struct Review: Sendable {
+    let pull: Pull
+    let content: Manuscript
+    // The files that were marked as viewed on GitHub.
+    var viewed: Set<String> = []
+    var files: [AnnotatedFile] { content.files }
+    var discussion: [ReviewComment] { content.discussion }
+    var warnings: [String] { content.warnings }
 }
 
 struct SourceFile: Sendable {
@@ -165,6 +198,10 @@ enum ReaderError: Error, LocalizedError, Equatable {
     case offline
     case cancelled
     case changed
+    // It is not there, or not for this account. GitHub does not tell which.
+    case missing
+    // It is there, and this sign-in may not read it.
+    case denied
     // GitHub does not accept the token any more.
     case rejected
 
@@ -174,6 +211,8 @@ enum ReaderError: Error, LocalizedError, Equatable {
         case .offline: "Offline"
         case .cancelled: "Cancelled"
         case .changed: "This pull request changed while loading. Refresh to read the latest revision."
+        case .missing: "Not found. Check the link or your access to this repository."
+        case .denied: "GitHub denied access. Check repository permissions."
         case .rejected: "GitHub no longer accepts this token. Create a new one to continue."
         }
     }

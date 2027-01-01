@@ -7,10 +7,12 @@ import UIKit
 final class ReaderModel {
     struct Entry: Identifiable {
         let id: Data
-        let path, name, folder: String
-        let status: FileStatus
+        let file: ChangedFile
+        let name, folder: String
         let part: Part
-        let additions, deletions, talks: Int
+        // The threads that are not settled.
+        let talks: Int
+        var path: String { file.path }
     }
 
     // What people say in one place, in the order it is read.
@@ -21,45 +23,78 @@ final class ReaderModel {
         var id: String { talk.id }
     }
 
-    // A file, opened in full at one of its lines.
-    struct Whole: Identifiable {
-        let file: ChangedFile
-        let added: Set<Int>
-        let line: Int?
-        var id: Data { Data(file.path.utf8) }
+    // What stands at the top of the page.
+    enum Spot: Equatable {
+        case title
+        case file(Int)
+        case talks
     }
 
     fileprivate(set) var entries: [Entry] = []
+    // The files that were put away.
+    fileprivate(set) var viewed: Set<Data> = []
     fileprivate(set) var stops: [Stop] = []
     // Comments that came after the last visit.
     fileprivate(set) var news: Set<String> = []
-    // The file at the top of the page, and the last thing that was said up to there.
-    fileprivate(set) var current: Int?
+    fileprivate(set) var spot = Spot.title
+    // The last thing that was said up to there.
     fileprivate(set) var stop: Int?
-    fileprivate(set) var isPastTitle = false
-    // Whether the page is on its way out, and the one below it gets the tabs back.
-    fileprivate(set) var isLeaving = false
-    var whole: Whole?
-    var showsComments = false
+    // Counts the files that were put away here, which can be felt.
+    fileprivate(set) var closings = 0
 
     @ObservationIgnored fileprivate weak var controller: ReaderController?
+
+    var current: Int? { if case .file(let index) = spot { index } else { nil } }
+
+    // The first file that is left to read.
+    var rest: Int? { entries.firstIndex { !viewed.contains($0.id) } }
+
+    // The threads that are worth a stop. Those that are settled only are when there is no other.
+    var turns: [Int] {
+        let open = stops.indices.filter { !stops[$0].talk.isResolved }
+        return open.isEmpty ? Array(stops.indices) : open
+    }
 
     func jump(to path: String) { controller?.jump(to: path) }
     func jump(to stop: Stop) { controller?.show(stop) }
     func turn(_ step: Int) { controller?.turnTalk(step) }
     func fold(_ isFolded: Bool) { controller?.foldAll(isFolded) }
     func resize(_ step: CGFloat) { controller?.resize(by: step) }
+    // From the title to the first line that changed.
+    func begin() { if let first = entries.first { jump(to: first.path) } }
+    // Puts away the file at the top and goes on with the next one. From the title it goes to the first that is left.
+    func finish() { controller?.finish() }
+    func setViewed(_ entry: Entry, _ isViewed: Bool) { controller?.setViewed(entry.id, isViewed) }
+    func find() { controller?.find(nil) }
+    // What is seen of the page right now.
+    func picture() -> UIView? { controller?.picture() }
+    // What can be done with the file at the top.
+    func acts() -> [[Act]] { current.flatMap { controller?.acts(on: $0) } ?? [] }
+}
+
+// What a page needs of the app around it.
+@MainActor
+struct Surroundings {
+    let pocket: Pocket
+    // Gives the rows what every other view finds in its environment.
+    let dress: (AnyView) -> AnyView
+    let open: (Route) -> Void
+    let search: (String, Project) -> Void
+    let onAspect: (Aspect) -> Void
+    let onSignIn: () -> Void
+    // The page this one takes the place of, once.
+    let departure: () -> UIView?
 }
 
 struct ReaderPage: UIViewControllerRepresentable {
-    let review: ReviewModel
-    let pocket: Pocket
+    let lectern: Lectern
     let model: ReaderModel
-    let showsTabs: () -> Bool
-    let onSignIn: () -> Void
+    let surroundings: Surroundings
+    // Closes the page. Nothing but the page knows where it is.
+    let ending: AnyView
 
     func makeUIViewController(context: Context) -> ReaderController {
-        ReaderController(review: review, pocket: pocket, model: model, showsTabs: showsTabs, onSignIn: onSignIn)
+        ReaderController(lectern, model: model, surroundings: surroundings, ending: ending)
     }
 
     func updateUIViewController(_ controller: ReaderController, context: Context) {}
@@ -111,10 +146,21 @@ final class ReaderController: UIViewController {
                     heights.append(setting.height(rows: turns.count + 1))
                 } else {
                     breaks.append([])
-                    if case .gap = row { heights.append(gap) } else { heights.append(0) }
+                    switch row {
+                    case .gap: heights.append(gap)
+                    case .picture: heights.append(BlobPicture.height)
+                    default: heights.append(0)
+                    }
                 }
             }
         }
+    }
+
+    // What a section of the table holds.
+    private enum Area: Equatable {
+        case preface
+        case file(Int)
+        case talks, end
     }
 
     // A place in the review that outlasts a new layout or a newer version of it.
@@ -128,53 +174,79 @@ final class ReaderController: UIViewController {
 
     // What a height was measured for.
     private enum Measure: Hashable {
-        case preface(Int)
+        case preface(Front)
         case talk(String)
         case row(Data, Int)
+        case end
     }
 
-    private let review: ReviewModel
-    private let pocket: Pocket
+    // Something on the page that is the same after the page was made anew.
+    private enum Sight: Hashable {
+        case preface(Front)
+        case title(Data?)
+        case talk(String)
+        case row(Data, Row)
+        case end
+    }
+
+    // Where everything in view stands, what moves it, and how it looks if that can change.
+    private typealias Seen = [Sight: (y: CGFloat, motion: Motion, picture: UIView?)]
+
+    private let lectern: Lectern
     private let model: ReaderModel
-    private let showsTabs: () -> Bool
-    private let onSignIn: () -> Void
+    private let surroundings: Surroundings
+    private let ending: AnyView
+    // Since when it is seen.
+    private var beginning: Date?
     private let opened = Opened()
-    private let table = UITableView(frame: .zero, style: .plain)
-    // Where the page ends, under the bar above it and the one below it.
-    private let (lid, foot) = (Cover(), Cover())
+    private let table = UITableView(frame: .zero, style: .grouped)
+    // Where the page ends under the bar. Below there is none, and it goes on to the end of the screen.
+    private let lid = Cover()
 
     private var sections: [Section] = []
     private var folio: Folio?
     private var waiting: Folio?
-    private var pull: Pull?
     private var trouble: String?
     private var isLoading = true
     private var isOffline = false
     private var setting = Setting(size: 12, width: 0, digits: 1)
     private var measured: [Measure: CGFloat] = [:]
-    private var folds: [Data: Bool] = [:]
+    // What was folded or opened by hand, for as long as the file stays the same.
+    private var folds: [Data: (sha: String, isFolded: Bool)] = [:]
+    private var viewed: Set<Data> {
+        get { model.viewed }
+        set { if model.viewed != newValue { model.viewed = newValue } }
+    }
     private var busy: Set<Data> = []
     private var failed: Set<Data> = []
-    private var preparation: Task<Void, Never>?
     private var turning: Place?
-    // Where the page is on its way to.
+    // Where a page that just opened begins, until it stands there with the bars in their place.
+    private var arrival: Place?
+    // Where the page is on its way to, and the file that is put away once it is there.
     private var goal: ((UITableView) -> CGFloat)?
+    private var closing: Data?
     private var stops: [(section: Int, row: Int?)] = []
     // The stop that was asked for, until the page is moved by hand, and the one a jump has yet to reach.
     private var chosen, landing: Int?
     private var pinch: (size: CGFloat, place: Place)?
+    private lazy var finder = PageFind(self, on: table)
+    private var finds: [(section: Int, line: Int, range: Range<Int>)] = []
+    private var found: Int?
+    // What is only there while the page opens or closes at some place.
+    private var props: [UIView] = []
+    // The first rows as the table has them.
+    private var fronts: [Front] = []
 
-    init(
-        review: ReviewModel, pocket: Pocket, model: ReaderModel, showsTabs: @escaping () -> Bool,
-        onSignIn: @escaping () -> Void
-    ) {
-        (self.review, self.pocket, self.model) = (review, pocket, model)
-        (self.showsTabs, self.onSignIn) = (showsTabs, onSignIn)
+    init(_ lectern: Lectern, model: ReaderModel, surroundings: Surroundings, ending: AnyView) {
+        (self.lectern, self.model, self.surroundings, self.ending) = (lectern, model, surroundings, ending)
         super.init(nibName: nil, bundle: nil)
         model.controller = self
     }
 
     required init?(coder: NSCoder) { fatalError() }
+
+    private var review: any Readable { lectern.review }
+    private var pocket: Pocket { surroundings.pocket }
 
     override func viewDidLoad() {
         super.viewDidLoad()
@@ -186,7 +258,7 @@ final class ReaderController: UIViewController {
         table.estimatedSectionFooterHeight = 0
         table.cellLayoutMarginsFollowReadableWidth = false
         table.scrollsToTop = true
-        // Code under a control would read as a part of it.
+        // Code under a bar would read as a part of it. Below there are only a few buttons, and the code goes on.
         table.topEdgeEffect.isHidden = true
         table.bottomEdgeEffect.isHidden = true
         table.dataSource = self
@@ -200,7 +272,6 @@ final class ReaderController: UIViewController {
         table.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         view.addSubview(table)
         view.addSubview(lid)
-        view.addSubview(foot)
         setContentScrollView(table)
 
         let refresh = UIRefreshControl()
@@ -219,19 +290,21 @@ final class ReaderController: UIViewController {
             controller.lay()
         }
         follow()
-        followReview()
+        followFolio()
+        followTarget()
     }
 
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
         let insets = view.safeAreaInsets
-        lid.frame = CGRect(x: 0, y: 0, width: view.bounds.width, height: insets.top)
-        // Without a bar the page goes down to the end of the screen.
-        let hasBar = insets.bottom > (view.window?.safeAreaInsets.bottom ?? 0) + 1
-        let height = hasBar ? insets.bottom : 0
-        foot.frame = CGRect(x: 0, y: view.bounds.height - height, width: view.bounds.width, height: height)
-        guard view.bounds.width - insets.left - insets.right != setting.width else { return }
-        lay(at: turning)
+        let lidFrame = CGRect(x: 0, y: 0, width: view.bounds.width, height: insets.top)
+        let hasMoved = lid.frame != lidFrame
+        lid.frame = lidFrame
+        if view.bounds.width - insets.left - insets.right != setting.width {
+            lay(at: turning ?? arrival)
+        } else if hasMoved, let arrival {
+            stand(at: arrival)
+        }
     }
 
     // The page moves on its own while the phone turns, so the place is taken before.
@@ -248,82 +321,132 @@ final class ReaderController: UIViewController {
     // The size of the code can have changed in the settings.
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
-        // The way back can also be given up half way.
-        model.isLeaving = false
         if setting.width > 0, CodeSize.current != setting.size { lay() }
+    }
+
+    override func viewIsAppearing(_ animated: Bool) {
+        super.viewIsAppearing(animated)
+        beginning = beginning ?? .now
+        if let page = surroundings.departure() { follow(page) }
+    }
+
+    override func viewDidAppear(_ animated: Bool) {
+        super.viewDidAppear(animated)
+        if let arrival, arrival.file != nil, let path = indexPath(of: arrival) { cell(at: path)?.flash() }
+        arrival = nil
+        goToTarget(animated: false)
     }
 
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
+        finder.end()
         remember()
-        guard isLeaving, showsTabs() else { return }
-        // SwiftUI would bring the tabs back only after the page is gone. Until then the field of the search has no bar to
-        // stand in and goes to the top.
-        model.isLeaving = true
-        tabBarController?.setTabBarHidden(false, animated: animated)
     }
 
-    private var isLeaving: Bool {
-        guard let stack = navigationController else { return false }
-        let pages = sequence(first: self as UIViewController, next: \.parent)
-        return !stack.viewControllers.contains { page in pages.contains { $0 === page } }
+    func picture() -> UIView? { table.snapshotView(afterScreenUpdates: false) }
+
+    // Comes up from where the page before it ended, as if both were one.
+    private func follow(_ page: UIView) {
+        page.isUserInteractionEnabled = false
+        page.frame.origin = .zero
+        view.insertSubview(page, belowSubview: lid)
+        guard !UIAccessibility.isReduceMotionEnabled else {
+            UIView.animate(withDuration: 0.25) {
+                page.alpha = 0
+            } completion: { _ in
+                page.removeFromSuperview()
+            }
+            return
+        }
+        let distance = view.bounds.height - view.safeAreaInsets.top
+        page.frame.origin.y = -distance
+        table.arrive(from: distance, in: 0.45)
+        page.arrive(from: distance, in: 0.45) { page.removeFromSuperview() }
     }
 
     // MARK: What is shown
 
-    private var id: PullID { review.id }
-
     private func follow() {
         withObservationTracking {
-            pull = review.review?.pull ?? review.preview
             (trouble, isLoading, isOffline) = (review.error, review.isLoading, pocket.offline)
+            // What else the first rows tell.
+            if let review = review as? ReviewModel { _ = (review.preview, review.review?.pull.revision, review.before) }
+            if let diff = review as? DiffModel { _ = diff.commits }
         } onChange: { [weak self] in
             Task { @MainActor in self?.follow() }
         }
         showPreface()
     }
 
-    private func followReview() {
-        let review = withObservationTracking {
-            self.review.review
+    private func followFolio() {
+        let folio = withObservationTracking {
+            lectern.folio
         } onChange: { [weak self] in
-            Task { @MainActor in self?.followReview() }
+            Task { @MainActor in self?.followFolio() }
         }
-        guard let review else { return }
-        preparation?.cancel()
-        preparation = Task { [weak self] in
-            let folio = await Folio.make(review)
-            guard !Task.isCancelled else { return }
-            self?.take(folio)
+        if let folio { take(folio) }
+    }
+
+    // A link can lead to another comment of the page that is open.
+    private func followTarget() {
+        let target = withObservationTracking {
+            lectern.target
+        } onChange: { [weak self] in
+            Task { @MainActor in self?.followTarget() }
         }
+        if target != nil, view.window != nil { goToTarget(animated: true) }
+    }
+
+    // A file can also be put away in the list of them all.
+    private func followViewed() {
+        let now = withObservationTracking {
+            Set(sections.map(\.leaf).filter { review.isViewed($0.file) }.map(\.id))
+        } onChange: { [weak self] in
+            Task { @MainActor in self?.followViewed() }
+        }
+        let changed = now.symmetricDifference(viewed)
+        guard !changed.isEmpty else { return }
+        let (place, seen) = (place(), seen())
+        viewed = now
+        for index in sections.indices where changed.contains(sections[index].leaf.id) {
+            folds[sections[index].leaf.id] = nil
+            sections[index].leaf.isFolded = now.contains(sections[index].leaf.id)
+            sections[index].set(in: setting)
+        }
+        reload(at: place, from: seen)
     }
 
     // A page that is moving under a finger is not exchanged.
     private func take(_ folio: Folio) {
         guard folio.edition != self.folio?.edition else { return }
-        if self.folio != nil, table.isDragging || table.isDecelerating {
+        if self.folio != nil, table.isDragging || table.isDecelerating || goal != nil {
             waiting = folio
             return
         }
         let isFirst = self.folio == nil
         let place = isFirst ? Place(file: review.focusPath.map { Data($0.utf8) }, line: review.focusLine) : place()
+        if isFirst { arrival = place }
+        // What was there before the page opened is simply there, and what comes late fades in.
+        let seen = view.window == nil ? nil : seen()
         let known = Dictionary(sections.map { ($0.leaf.id, $0.leaf) }, uniquingKeysWith: { first, _ in first })
         self.folio = folio
         waiting = nil
+        (finds, found) = ([], nil)
+        viewed = Set(folio.leaves.filter { review.isViewed($0.file) }.map(\.id))
         sections = folio.leaves.map { leaf in
             var leaf = leaf
             if let old = known[leaf.id], old.file.sha == leaf.file.sha, old.gaps == leaf.gaps {
                 (leaf.openings, leaf.source) = (old.openings, old.source)
             }
-            if let isFolded = folds[leaf.id] { leaf.isFolded = isFolded }
+            if viewed.contains(leaf.id) { leaf.isFolded = true }
+            if let fold = folds[leaf.id], fold.sha == leaf.file.sha { leaf.isFolded = fold.isFolded }
             return Section(leaf: leaf)
         }
         model.entries = sections.map { section in
             let leaf = section.leaf
             return ReaderModel.Entry(
-                id: leaf.id, path: leaf.file.path, name: leaf.name, folder: leaf.folder, status: leaf.file.status,
-                part: leaf.part,
-                additions: leaf.file.additions, deletions: leaf.file.deletions, talks: leaf.talks.count)
+                id: leaf.id, file: leaf.file, name: leaf.name, folder: leaf.folder, part: leaf.part,
+                talks: leaf.talks.count { !$0.isResolved })
         }
         model.stops =
             sections.flatMap { section in
@@ -331,17 +454,27 @@ final class ReaderController: UIViewController {
             } + folio.talks.map { ReaderModel.Stop(talk: $0, file: nil) }
         model.news = Set(model.stops.flatMap(\.talk.comments).filter(review.isNew).map(\.id))
         chosen = nil
-        lay(at: place)
-        if isFirst, place.file != nil, let path = indexPath(of: place) { cell(at: path)?.flash() }
+        lay(at: place, from: seen)
+        followViewed()
         report()
+        if view.window != nil { goToTarget(animated: !isFirst) }
     }
 
     private func takeWaiting() {
         if let waiting { take(waiting) }
     }
 
+    // Goes to the comment that a link points at.
+    private func goToTarget(animated: Bool) {
+        guard setting.width > 0, let target = lectern.target,
+            let index = model.stops.firstIndex(where: { $0.talk.comments.contains { $0.id == target } })
+        else { return }
+        lectern.target = nil
+        go(to: index, animated: animated)
+    }
+
     // Sets every line for the width and the size of the text, and stays at the same place.
-    private func lay(at place: Place? = nil) {
+    private func lay(at place: Place? = nil, from seen: Seen? = nil) {
         let insets = view.safeAreaInsets
         let width = view.bounds.width - insets.left - insets.right
         guard width > 0 else { return }
@@ -350,49 +483,152 @@ final class ReaderController: UIViewController {
         if next.width != setting.width { measured = [:] }
         setting = next
         for index in sections.indices { sections[index].set(in: next) }
-        reload(at: place)
+        reload(at: place, from: seen)
     }
 
     // Rows come and go in one step. When the table animates them it chooses what stays in place, which goes wrong next
     // to rows it has only estimated.
-    private func reload(at place: Place, fades: Bool = false) {
-        if fades {
-            let fade = CATransition()
-            fade.duration = 0.2
-            table.layer.add(fade, forKey: "fade")
+    private func reload(at place: Place, from seen: Seen? = nil) {
+        func change() {
+            fronts = front()
+            findStops()
+            table.reloadData()
+            table.layoutIfNeeded()
+            if place.file != nil { stand(at: place) }
         }
-        findStops()
-        table.reloadData()
-        table.layoutIfNeeded()
-        if place.file != nil { stand(at: place) }
+        if let seen { settle(from: seen, change) } else { change() }
+    }
+
+    private func fade(_ view: UIView) {
+        let fade = CATransition()
+        fade.duration = 0.2
+        view.layer.add(fade, forKey: "fade")
     }
 
     private func showPreface() {
         guard table.window != nil || folio == nil else { return }
-        UIView.performWithoutAnimation {
-            if table.numberOfRows(inSection: 0) == numberOfPrefaceRows {
+        let isLive = table.window != nil && setting.width > 0
+        guard front() == fronts else { return reload(at: place(), from: isLive ? seen() : nil) }
+        func change() {
+            UIView.performWithoutAnimation {
                 // A new height out of sight would move the lines that are being read.
                 table.reconfigureRows(at: (table.indexPathsForVisibleRows ?? []).filter { $0.section == 0 })
-            } else {
-                table.reloadSections(IndexSet(integer: 0), with: .none)
+                table.layoutIfNeeded()
             }
+        }
+        if isLive { settle(from: seen(), change) } else { change() }
+    }
+
+    // What a list told holds the place until it has arrived.
+    private var isPart: Bool { folio == nil || isLoading }
+
+    private var comments: Int {
+        let count = model.stops.reduce(0) { $0 + $1.talk.comments.total }
+        return count == 0 && isPart ? pull?.commentCount ?? 0 : count
+    }
+
+    private var reviewers: [Reviewer] {
+        let known = pull?.reviewers ?? []
+        return folio.map { $0.reviewers.isEmpty && isPart ? known : $0.reviewers } ?? known
+    }
+
+    private func front() -> [Front] {
+        let text = pull?.body ?? (review as? DiffModel)?.commit?.details ?? ""
+        let parts = pullPreface(.head)?.parts ?? changePreface(.head)?.parts ?? []
+        return parts + (text.allSatisfy(\.isWhitespace) ? [] : [.text])
+            + (folio == nil || (sections.isEmpty && pull?.issue == nil) ? [.instead] : [])
+    }
+
+    private var pull: Pull? { (review as? ReviewModel)?.preview }
+
+    // MARK: Settling
+
+    // It has to be asked for before anything else changes, because the rows only know by their place what they show.
+    private func seen() -> Seen {
+        var seen: Seen = [:]
+        for (sight, y, view) in sights() {
+            let canChange = sight == .preface(.head) || sight == .preface(.facts)
+            seen[sight] = (y, view.motion, canChange ? view.snapshotView(afterScreenUpdates: false) : nil)
+        }
+        return seen
+    }
+
+    // What comes late fades in where it belongs, and what was there makes room for it. Nothing is seen twice, as it is
+    // when one picture of the whole page turns into another.
+    private func settle(from seen: Seen, _ change: () -> Void) {
+        guard !UIAccessibility.isReduceMotionEnabled else {
+            fade(table)
+            return change()
+        }
+        change()
+        var last = Motion()
+        for (sight, y, view) in sights() {
+            guard let old = seen[sight] else {
+                // Either it was below the end of the screen and comes along with the one before it, or it is new here.
+                view.motion = last.way > 0.5 ? Motion(slides: last.slides) : Motion(fade: .appearing())
+                continue
+            }
+            // Lines that only hold the place do not have to come from somewhere.
+            guard sight != .preface(.instead) else {
+                view.rest()
+                continue
+            }
+            last = old.motion
+            if abs(old.y - y) > 0.5 { last.slides.append(.arriving(from: old.y - y)) }
+            view.motion = last
+            if let picture = old.picture { (view as? RailCell)?.dissolve(from: picture) }
         }
     }
 
-    // Under the preface stands what there is instead of the changes.
-    private var numberOfPrefaceRows: Int { folio == nil || sections.isEmpty ? 2 : 1 }
+    // What is in view, from the top to the bottom, and how far down it stands.
+    private func sights() -> [(sight: Sight, y: CGFloat, view: UIView)] {
+        let offset = table.contentOffset.y
+        var sights: [(sight: Sight, y: CGFloat, view: UIView)] = []
+        for path in table.indexPathsForVisibleRows ?? [] {
+            guard let cell = table.cellForRow(at: path), let sight = sight(path) else { continue }
+            sights.append((sight, table.rectForRow(at: path).minY - offset, cell))
+        }
+        for section in 1..<max(numberOfSections(in: table), 1) {
+            guard let header = table.headerView(forSection: section) else { continue }
+            sights.append(
+                (
+                    .title(sections[safe: section - 1]?.leaf.id), table.rectForHeader(inSection: section).minY - offset,
+                    header
+                ))
+        }
+        return sights.sorted { $0.y < $1.y }
+    }
+
+    private func sight(_ path: IndexPath) -> Sight? {
+        switch area(path.section) {
+        case .preface: return fronts[safe: path.row].map { .preface($0) }
+        case .talks: return folio?.talks[safe: path.row].map { .talk($0.id) }
+        case .end: return .end
+        case .file(let index):
+            let section = sections[index]
+            guard let row = section.rows[safe: path.row] else { return nil }
+            if case .talk(let index) = row { return .talk(section.leaf.talks[index].id) }
+            return .row(section.leaf.id, row)
+        }
+    }
 
     // MARK: Places
 
     private var inset: CGFloat { table.adjustedContentInset.top }
     private var top: CGFloat { table.contentOffset.y + inset }
 
+    private func area(_ section: Int) -> Area {
+        if section == 0 { return .preface }
+        if section <= sections.count { return .file(section - 1) }
+        return section == talkSection ? .talks : .end
+    }
+
     private func place() -> Place {
         guard folio != nil, top > 1 else { return Place() }
-        guard let path = table.indexPathForRow(at: CGPoint(x: 1, y: top + FileHeader.height + 1)),
+        guard let path = table.indexPathForRow(at: CGPoint(x: 1, y: top + 1)),
             let section = sections[safe: path.section - 1]
         else {
-            // Between two folded files there is no row, only the header at the top.
+            // The title of a file is no row, and neither is what stands between two of them.
             guard let index = sections.indices.last(where: { table.rect(forSection: $0 + 1).minY <= top + 1 }) else {
                 return Place()
             }
@@ -424,10 +660,8 @@ final class ReaderController: UIViewController {
     private func stand(at place: Place) {
         guard let file = place.file, let index = sections.firstIndex(where: { $0.leaf.id == file }) else { return }
         let found = indexPath(of: place)
-        let offset = place.offset == 0 ? FileHeader.height : place.offset
         move(animated: false) { table in
-            if let found { return table.rectForRow(at: found).minY - offset }
-            return table.rect(forSection: index + 1).minY - min(place.offset, 0)
+            (found.map { table.rectForRow(at: $0) } ?? table.rect(forSection: index + 1)).minY - place.offset
         }
     }
 
@@ -455,24 +689,26 @@ final class ReaderController: UIViewController {
     }
 
     private func report() {
-        let isPastTitle = top > 56
-        if model.isPastTitle != isPastTitle { model.isPastTitle = isPastTitle }
-        let index = sections.isEmpty ? nil : fileAtTop()
-        if model.current != index { model.current = index }
+        lid.hasEdge = top > 0.5
+        let spot = spot()
+        if model.spot != spot { model.spot = spot }
         let stop = chosen ?? stopAtTop()
         if model.stop != stop { model.stop = stop }
     }
 
-    private func fileAtTop() -> Int? {
-        let point = CGPoint(x: 1, y: top + FileHeader.height + 1)
-        if let path = table.indexPathForRow(at: point), path.section > 0 {
-            return min(path.section - 1, sections.count - 1)
+    private func spot() -> ReaderModel.Spot {
+        guard !sections.isEmpty, top > 1 else { return .title }
+        let last = (1..<numberOfSections(in: table)).last { table.rect(forSection: $0).minY <= top + 1 }
+        switch area(last ?? 0) {
+        case .preface: return .title
+        case .file(let index): return .file(index)
+        case .talks: return .talks
+        case .end: return folio?.talks.isEmpty == false ? .talks : .file(sections.count - 1)
         }
-        return sections.indices.last { table.rect(forSection: $0 + 1).minY <= top + 1 }
     }
 
     private func remember() {
-        guard folio != nil else { return }
+        guard folio != nil, arrival == nil else { return }
         let place = place()
         // No file has an empty name, so a review that was left at its title opens there again.
         review.remember(file: place.file.map { String(decoding: $0, as: UTF8.self) } ?? "", line: place.line)
@@ -483,7 +719,7 @@ final class ReaderController: UIViewController {
     func jump(to path: String) {
         // Names that look the same can be two files, which their bytes tell apart.
         guard let index = sections.firstIndex(where: { $0.leaf.id == Data(path.utf8) }) else { return }
-        unfold(index)
+        if !viewed.contains(sections[index].leaf.id) { unfold(index) }
         move(animated: true) { $0.rect(forSection: index + 1).minY }
     }
 
@@ -505,22 +741,24 @@ final class ReaderController: UIViewController {
 
     // Goes to the talk after or before the one that is read, and around from the last to the first.
     func turnTalk(_ step: Int) {
-        guard !stops.isEmpty else { return }
-        guard let current = chosen ?? model.stop else { return go(to: step > 0 ? 0 : stops.count - 1) }
+        let turns = model.turns
+        guard let first = turns.first, let last = turns.last else { return }
+        guard let current = chosen ?? model.stop else { return go(to: step > 0 ? first : last) }
+        if step > 0 { return go(to: turns.first { $0 > current } ?? first) }
         // The way up leads to the beginning of the one that is read, if the page is past it.
-        let isPast = step < 0 && chosen == nil && y(current) < top - 2
-        go(to: isPast ? current : (current + step + stops.count) % stops.count)
+        let isPast = chosen == nil && turns.contains(current) && y(current) < top - 2
+        go(to: isPast ? current : turns.last { $0 < current } ?? last)
     }
 
     func show(_ stop: ReaderModel.Stop) {
         if let index = model.stops.firstIndex(where: { $0.id == stop.id }) { go(to: index) }
     }
 
-    private func go(to stop: Int) {
+    private func go(to stop: Int, animated: Bool = true) {
         guard let place = stops[safe: stop] else { return }
         if place.section != talkSection { unfold(place.section - 1) }
         (chosen, landing) = (stop, stop)
-        move(animated: true) { [weak self] _ in self?.y(stop) ?? 0 }
+        move(animated: animated) { [weak self] _ in self?.y(stop) ?? 0 }
     }
 
     // Several short ones can share the end of the page, where a jump no longer moves it.
@@ -536,7 +774,7 @@ final class ReaderController: UIViewController {
         guard !stops.isEmpty, top > 1 else { return nil }
         let insets = table.adjustedContentInset
         let left = table.contentSize.height + insets.bottom - table.bounds.maxY
-        let landing = FileHeader.height + table.bounds.height * 0.25 + 2
+        let landing = table.bounds.height * 0.25 + 2
         let edge = top + max(landing, table.bounds.height - insets.top - insets.bottom - max(left, 0) - 2)
         guard let path = table.indexPathForRow(at: CGPoint(x: 1, y: edge)) ?? table.indexPathsForVisibleRows?.last
         else { return nil }
@@ -547,16 +785,15 @@ final class ReaderController: UIViewController {
     private func lead(_ row: Int, _ section: Int) -> CGFloat {
         guard let heights = sections[safe: section - 1]?.heights else { return FileHeader.height }
         let before = heights[max(row - 6, 0)..<row].reduce(0, +)
-        return FileHeader.height + min(before, table.bounds.height * 0.25)
+        return min(before, table.bounds.height * 0.25)
     }
-
-    private func showComments() { model.showsComments = true }
 
     // MARK: Folding and opening
 
     private func set(_ index: Int, isFolded: Bool) {
+        let leaf = sections[index].leaf
         sections[index].leaf.isFolded = isFolded
-        folds[sections[index].leaf.id] = isFolded
+        folds[leaf.id] = (leaf.file.sha, isFolded)
         sections[index].set(in: setting)
     }
 
@@ -568,13 +805,87 @@ final class ReaderController: UIViewController {
         reload(at: place)
     }
 
-    // The header that was pressed is where the eye is, so it stays while the lines under it come and go.
+    // Opens or closes the page at one place. What follows slides off what comes, or over what goes, and everything above
+    // it stays. The rows themselves come and go in one step.
+    private func part(
+        _ seam: () -> (top: CGFloat, next: CGFloat), follows: (IndexPath) -> Bool, change: () -> Void
+    ) {
+        for prop in props { prop.removeFromSuperview() }
+        props = []
+        guard view.window != nil, !UIAccessibility.isReduceMotionEnabled else {
+            fade(table)
+            return change()
+        }
+        let (width, height) = (table.bounds.width, table.bounds.height)
+        func measure() -> (top: CGFloat, next: CGFloat) {
+            let seam = seam()
+            let offset = table.contentOffset.y
+            return (seam.top - offset, min(max(seam.next - offset, 0), height))
+        }
+        func picture(from start: CGFloat, to end: CGFloat) -> UIView? {
+            guard end - start > 1 else { return nil }
+            let frame = CGRect(x: 0, y: table.contentOffset.y + start, width: width, height: end - start)
+            return table.resizableSnapshotView(from: frame, afterScreenUpdates: false, withCapInsets: .zero)
+        }
+        let old = measure()
+        let (gone, tail) = (picture(from: max(old.top, 0), to: old.next), picture(from: old.next, to: height))
+        change()
+        table.layoutIfNeeded()
+        let new = measure()
+        let offset = table.contentOffset.y
+        func put(_ prop: UIView, at y: CGFloat, level: CGFloat) {
+            prop.frame.origin = CGPoint(x: 0, y: offset + y)
+            prop.layer.zPosition = level
+            prop.isUserInteractionEnabled = false
+            table.addSubview(prop)
+            prop.stay()
+            props.append(prop)
+        }
+        CATransaction.begin()
+        CATransaction.setCompletionBlock { [weak self, props = [gone, tail]] in
+            for prop in props { prop?.removeFromSuperview() }
+            self?.props.removeAll { $0.superview == nil }
+        }
+        let distance = old.next - new.next
+        if distance < 0 {
+            if let tail {
+                put(tail, at: new.next, level: 4)
+                tail.arrive(from: distance)
+            }
+        } else {
+            if let gone { put(gone, at: max(old.top, 0), level: 1) }
+            let curtain = UIView(frame: CGRect(x: 0, y: 0, width: width, height: height))
+            curtain.backgroundColor = Theme.surface
+            put(curtain, at: new.next, level: 2)
+            curtain.arrive(from: distance)
+            for path in table.indexPathsForVisibleRows ?? [] where follows(path) {
+                table.cellForRow(at: path)?.arrive(from: distance, level: 3)
+            }
+            for section in 0..<numberOfSections(in: table) where follows(IndexPath(row: NSNotFound, section: section)) {
+                table.headerView(forSection: section)?.arrive(from: distance, level: 3)
+            }
+        }
+        CATransaction.commit()
+    }
+
+    // The title of a file, and where the next one begins.
+    private func seam(_ index: Int) -> (top: CGFloat, next: CGFloat) {
+        let next =
+            index + 2 < numberOfSections(in: table) ? table.rect(forSection: index + 2).minY : table.contentSize.height
+        return (table.rectForHeader(inSection: index + 1).maxY, next)
+    }
+
+    // The title that was pressed is where the eye is, so it stays while the lines under it come and go.
     private func toggle(_ index: Int) {
         let isFolded = !sections[index].leaf.isFolded
         let edge = table.rect(forSection: index + 1).minY - top
         let place = edge > 1 ? place() : Place(file: sections[index].leaf.id, offset: isFolded ? 0 : edge)
-        set(index, isFolded: isFolded)
-        reload(at: place, fades: true)
+        part(
+            { seam(index) }, follows: { $0.section > index + 1 },
+            change: {
+                set(index, isFolded: isFolded)
+                reload(at: place)
+            })
         let header = table.headerView(forSection: index + 1) as? FileHeader
         header?.turn(!isFolded, animated: false)
         header?.turn(isFolded, animated: true)
@@ -582,14 +893,91 @@ final class ReaderController: UIViewController {
     }
 
     func foldAll(_ isFolded: Bool) {
+        let seen = seen()
         let file = sections[safe: model.current ?? 0]?.leaf.id
         for index in sections.indices {
             sections[index].leaf.isFolded = isFolded
-            folds[sections[index].leaf.id] = isFolded
+            folds[sections[index].leaf.id] = (sections[index].leaf.file.sha, isFolded)
         }
         let isAtTop = top < 1
-        lay(at: isAtTop ? Place() : Place(file: file))
+        lay(at: isAtTop ? Place() : Place(file: file), from: seen)
         report()
+    }
+
+    private func note(_ index: Int, isViewed: Bool) {
+        let leaf = sections[index].leaf
+        if isViewed { viewed.insert(leaf.id) } else { viewed.remove(leaf.id) }
+        // Without the choice that was made by hand, as the file follows this one from now on.
+        folds[leaf.id] = nil
+        review.setViewed(leaf.file, isViewed)
+    }
+
+    func setViewed(_ id: Data, _ isViewed: Bool) {
+        guard let index = sections.firstIndex(where: { $0.leaf.id == id }) else { return }
+        let (place, seen) = (place(), seen())
+        note(index, isViewed: isViewed)
+        sections[index].leaf.isFolded = isViewed
+        sections[index].set(in: setting)
+        reload(at: place, from: seen)
+    }
+
+    // What was read is put away, and the next file that is left comes to the top.
+    func finish() {
+        guard let index = model.current, let leaf = sections[safe: index]?.leaf else { return start() }
+        model.closings += 1
+        if viewed.contains(leaf.id) {
+            note(index, isViewed: false)
+            return toggleOpen(index)
+        }
+        note(index, isViewed: true)
+        let next = sections.indices[(index + 1)...].first { !viewed.contains(sections[$0].leaf.id) }
+        let target = next.map { $0 + 1 } ?? sections.count + 1
+        let distance = table.rect(forSection: target).minY - top
+        if distance < table.bounds.height, !UIAccessibility.isReduceMotionEnabled {
+            // It is in sight, so the page only goes on to it, and what was read folds once it is gone.
+            closing = leaf.id
+            move(animated: true) { $0.rect(forSection: target).minY }
+            if goal == nil { close() }
+            return
+        }
+        part(
+            { (top, table.rect(forSection: target).minY) }, follows: { $0.section >= target },
+            change: {
+                sections[index].leaf.isFolded = true
+                sections[index].set(in: setting)
+                findStops()
+                table.reloadData()
+                table.layoutIfNeeded()
+                move(animated: false) { $0.rect(forSection: target).minY }
+            })
+    }
+
+    private func start() {
+        guard let next = model.rest else { return }
+        model.closings += 1
+        move(animated: true) { $0.rect(forSection: next + 1).minY }
+    }
+
+    private func toggleOpen(_ index: Int) {
+        guard sections[index].leaf.isFolded else { return refreshHeader(index) }
+        let seen = seen()
+        sections[index].leaf.isFolded = false
+        sections[index].set(in: setting)
+        reload(at: Place(file: sections[index].leaf.id), from: seen)
+    }
+
+    private func close() {
+        guard let id = closing, let index = sections.firstIndex(where: { $0.leaf.id == id }) else { return }
+        closing = nil
+        let place = place()
+        sections[index].leaf.isFolded = true
+        sections[index].set(in: setting)
+        reload(at: place)
+    }
+
+    private func refreshHeader(_ index: Int) {
+        guard let header = table.headerView(forSection: index + 1) as? FileHeader else { return }
+        header.show(sections[index].leaf, isViewed: viewed.contains(sections[index].leaf.id))
     }
 
     private func open(_ gap: Int, in index: Int, whole: Bool = false) {
@@ -620,13 +1008,32 @@ final class ReaderController: UIViewController {
     }
 
     private func reveal(_ gap: Int, in index: Int, whole: Bool) {
-        guard sections[index].leaf.gaps.indices.contains(gap) else { return }
+        guard sections[index].leaf.gaps.indices.contains(gap),
+            let row = sections[index].rows.firstIndex(of: .gap(gap))
+        else { return }
         var place = place()
         // What was hidden at the top of the page starts there.
         if case .gap? = place.row { place.row = nil }
-        sections[index].leaf.open(gap, whole: whole)
-        sections[index].set(in: setting)
-        reload(at: place, fades: true)
+        // The row after it is what the page opens at.
+        let next = sections[index].rows[safe: row + 1]
+        let section = index + 1
+        func position() -> Int? { next.flatMap { sections[index].rows.firstIndex(of: $0) } }
+        part(
+            {
+                let start = table.rectForRow(
+                    at: IndexPath(row: min(row, sections[index].rows.count - 1), section: section))
+                guard let position = position() else { return (start.minY, seam(index).next) }
+                return (start.minY, table.rectForRow(at: IndexPath(row: position, section: section)).minY)
+            },
+            follows: { path in
+                path.section > section
+                    || (path.section == section && path.row != NSNotFound && path.row >= position() ?? .max)
+            },
+            change: {
+                sections[index].leaf.open(gap, whole: whole)
+                sections[index].set(in: setting)
+                reload(at: place)
+            })
     }
 
     private func refreshGaps(_ index: Int) {
@@ -646,9 +1053,26 @@ final class ReaderController: UIViewController {
         cell.onFile = { [weak self] in self?.openWhole(leaf, at: place.last.map { $0 + 1 } ?? place.first) }
     }
 
+    // The commit that the files of this page are read at.
+    private var commit: String? {
+        if let review = review as? ReviewModel { return review.review?.pull.head }
+        guard let diff = review as? DiffModel else { return nil }
+        switch diff.source {
+        case .commit(_, let sha): return sha
+        case .range(_, _, let to), .news(_, _, let to): return to
+        }
+    }
+
+    private func place(of leaf: Leaf, at line: Int? = nil) -> FileModel.Place {
+        FileModel.Place(
+            project: review.project, path: leaf.file.path, commit: commit,
+            sha: leaf.file.sha.isEmpty ? nil : leaf.file.sha, line: line)
+    }
+
     private func openWhole(_ leaf: Leaf, at line: Int?) {
-        model.whole = ReaderModel.Whole(
-            file: leaf.file, added: Set(leaf.inks.lazy.filter { $0.kind == .addition }.compactMap(\.new)), line: line)
+        let place = place(of: leaf, at: line)
+        pocket.script(place).file.added = Set(leaf.inks.lazy.filter { $0.kind == .addition }.compactMap(\.new))
+        surroundings.open(.file(place))
     }
 
     // MARK: Size
@@ -684,67 +1108,228 @@ final class ReaderController: UIViewController {
 
     // MARK: Menus
 
-    private func menu(for index: Int) -> UIMenu? {
-        guard let leaf = sections[safe: index]?.leaf else { return nil }
-        var actions: [UIMenuElement] = []
-        if leaf.file.status != .removed {
-            actions.append(
-                UIAction(title: "Open Whole File", image: UIImage(systemName: "doc.text")) { [weak self] _ in
-                    self?.openWhole(leaf, at: nil)
-                })
+    func acts(on index: Int) -> [[Act]] {
+        guard let leaf = sections[safe: index]?.leaf else { return [] }
+        let isViewed = viewed.contains(leaf.id)
+        let isGone = leaf.file.status == .removed
+        var first = [
+            Act(isViewed ? "Mark as Not Viewed" : "Mark as Viewed", isViewed ? "circle" : "checkmark.circle") {
+                [weak self] in self?.setViewed(leaf.id, !isViewed)
+            }
+        ]
+        if !isGone {
+            first.append(Act("Open Whole File", "doc.text") { [weak self] in self?.openWhole(leaf, at: nil) })
         }
-        actions.append(
-            UIAction(title: "Copy Path", image: UIImage(systemName: "doc.on.doc")) { _ in
-                UIPasteboard.general.string = leaf.file.path
+        first.append(
+            Act("History", "clock.arrow.circlepath") { [weak self] in
+                guard let self else { return }
+                surroundings.open(.history(CommitsModel.Place(project: review.project, path: leaf.file.path)))
             })
-        actions.append(openOnGitHub(id.url(path: leaf.file.path)))
-        return UIMenu(children: actions)
+        return [first, [.copy("Copy Path", leaf.file.path), .web(url(of: leaf))]]
     }
 
-    private func openOnGitHub(_ url: URL) -> UIAction {
-        UIAction(title: "Open on GitHub", image: UIImage(systemName: "arrow.up.right")) { _ in
-            UIApplication.shared.open(url)
+    // A place in the pull request where there is one, and else in the file.
+    private func url(of leaf: Leaf, at ink: Ink? = nil) -> URL {
+        if let review = review as? ReviewModel {
+            return review.id.url(path: leaf.file.path, line: ink?.number, isLeft: ink?.kind == .deletion)
         }
+        return place(of: leaf, at: ink?.new).url
     }
 
-    private func menu(for ink: Ink, of leaf: Leaf, at path: IndexPath) -> UIMenu {
+    private func acts(on ink: Ink, of leaf: Leaf, at path: IndexPath, word: String?) -> [[Act]] {
         let rows = sections[path.section - 1].rows
         // The changed lines around it, or the unchanged ones up to the next change.
-        var actions = actions(for: ink) {
+        let line = acts(on: ink) {
             Passage.around(path.row, in: rows.count) { row in
                 leaf.ink(rows[row]).flatMap { ($0.kind == .context) == (ink.kind == .context) ? $0.source : nil }
             }
         }
+        var places: [Act] = []
         if leaf.file.status != .removed {
             let line = ink.new ?? rows[path.row...].lazy.compactMap { leaf.ink($0)?.new }.first
-            actions.append(
-                UIAction(title: "Open Whole File", image: UIImage(systemName: "doc.text")) { [weak self] _ in
-                    self?.openWhole(leaf, at: line)
-                })
+            places.append(Act("Open Whole File", "doc.text") { [weak self] in self?.openWhole(leaf, at: line) })
         }
-        let url = id.url(path: leaf.file.path, line: ink.number, isLeft: ink.kind == .deletion)
-        actions.append(
-            UIAction(title: "Copy Link", image: UIImage(systemName: "link")) { _ in UIPasteboard.general.url = url })
-        actions.append(openOnGitHub(url))
-        return UIMenu(children: actions)
+        let url = url(of: leaf, at: ink)
+        places += [Act("Copy Link", "link") { UIPasteboard.general.url = url }, .web(url)]
+        let search = surroundings.search
+        let project = review.project
+        return [lookups(word, find: { [weak self] in self?.find($0) }, search: { search($0, project) }), line, places]
     }
 
     private func cell(at path: IndexPath) -> RailCell? { table.cellForRow(at: path) as? RailCell }
 }
 
+extension CAAnimation {
+    fileprivate static func appearing() -> CABasicAnimation {
+        let fade = CABasicAnimation(keyPath: "opacity")
+        (fade.fromValue, fade.toValue, fade.duration) = (0, 1, 0.25)
+        fade.timingFunction = CAMediaTimingFunction(name: .easeOut)
+        return fade
+    }
+
+    // Starts from somewhere else and runs to where the view already is. Nothing has to be cleaned up afterwards.
+    fileprivate static func arriving(from distance: CGFloat, in time: TimeInterval = 0.34) -> CASpringAnimation {
+        let slide = CASpringAnimation(perceptualDuration: time, bounce: 0)
+        slide.keyPath = "transform.translation.y"
+        (slide.fromValue, slide.toValue, slide.isAdditive) = (distance, 0, true)
+        slide.duration = slide.settlingDuration
+        return slide
+    }
+}
+
+// What runs on a view. Another one that shows the same from now on takes it over as it is, and what comes on top of it is
+// added. That way nothing stops and starts again when one thing arrives right after another.
+private struct Motion {
+    var slides: [CASpringAnimation] = []
+    var fade: CABasicAnimation?
+
+    // How far it still is from where it belongs.
+    var way: CGFloat {
+        slides.reduce(0) { way, slide in
+            let time = slide.beginTime > 0 ? max(CACurrentMediaTime() - slide.beginTime, 0) : 0
+            let turn = sqrt(slide.stiffness / slide.mass) * time
+            return way + (slide.fromValue as? CGFloat ?? 0) * (1 + turn) * exp(-turn)
+        }
+    }
+}
+
+extension UIView {
+    fileprivate func arrive(
+        from distance: CGFloat, in time: TimeInterval = 0.34, level: CGFloat? = nil, then end: (() -> Void)? = nil
+    ) {
+        CATransaction.begin()
+        if let end { CATransaction.setCompletionBlock(end) }
+        let slide = CAAnimation.arriving(from: distance, in: time)
+        layer.add(slide, forKey: "arrive")
+        if let level { lift(to: level, for: slide.duration) }
+        CATransaction.commit()
+    }
+
+    private func lift(to level: CGFloat, for time: TimeInterval) {
+        let lift = CABasicAnimation(keyPath: "zPosition")
+        (lift.fromValue, lift.toValue, lift.duration) = (level, level, time)
+        layer.add(lift, forKey: "lift")
+    }
+
+    fileprivate var motion: Motion {
+        get {
+            let keys = layer.animationKeys() ?? []
+            return Motion(
+                slides: keys.filter { $0.hasPrefix("arrive") }.compactMap {
+                    layer.animation(forKey: $0) as? CASpringAnimation
+                }, fade: layer.animation(forKey: "appear") as? CABasicAnimation)
+        }
+        set {
+            rest()
+            for (index, slide) in newValue.slides.enumerated() { layer.add(slide, forKey: "arrive \(index)") }
+            if let fade = newValue.fade { layer.add(fade, forKey: "appear") }
+            if let last = newValue.slides.last { lift(to: 3, for: last.duration) }
+        }
+    }
+
+    // Is only there while others are on their way, and gone in the frame they arrive in. Whoever takes it away afterwards
+    // is a frame late, and that can be seen.
+    fileprivate func stay(
+        _ time: TimeInterval = CASpringAnimation(perceptualDuration: 0.34, bounce: 0).settlingDuration
+    ) {
+        let stay = CABasicAnimation(keyPath: "opacity")
+        (stay.fromValue, stay.toValue, stay.duration) = (1, 1, time)
+        layer.opacity = 0
+        layer.add(stay, forKey: "stay")
+    }
+
+    // A view that is used for something else, or moved anew, is no longer on its way.
+    fileprivate func rest() {
+        for key in layer.animationKeys() ?? [] where key.hasPrefix("arrive") || key == "lift" || key == "appear" {
+            layer.removeAnimation(forKey: key)
+        }
+    }
+}
+
+// MARK: Finding
+
+extension ReaderController: Findable {
+    func find(_ text: String?) { finder.begin(with: text) }
+
+    func find(_ text: String, _ options: NSString.CompareOptions) -> Int {
+        finds = sections.enumerated().flatMap { index, section in
+            section.leaf.inks.enumerated().flatMap { line, ink in
+                ink.kind.isCode ? ink.places(of: text, options).map { (index, line, $0) } : []
+            }
+        }
+        found = nil
+        refreshInks()
+        return finds.count
+    }
+
+    var nearest: Int {
+        guard let path = table.indexPathForRow(at: CGPoint(x: 1, y: top + 1)) else { return 0 }
+        var line = 0
+        if case .line(let index)? = sections[safe: path.section - 1]?.rows[safe: path.row] { line = index }
+        return finds.firstIndex { ($0.section, $0.line) >= (path.section - 1, line) } ?? 0
+    }
+
+    func showFound(_ index: Int) {
+        guard let find = finds[safe: index] else { return }
+        found = index
+        unfold(find.section)
+        guard let row = sections[find.section].leaf.row(ofInk: find.line) else { return }
+        let path = IndexPath(row: row, section: find.section + 1)
+        move(animated: true) { $0.rectForRow(at: path).minY - $0.bounds.height * 0.2 }
+        refreshInks()
+    }
+
+    func endFinding() {
+        guard !finds.isEmpty else { return }
+        (finds, found) = ([], nil)
+        refreshInks()
+    }
+
+    private func refreshInks() {
+        for path in table.indexPathsForVisibleRows ?? [] {
+            guard let cell = table.cellForRow(at: path) as? InkCell, let section = sections[safe: path.section - 1],
+                let row = section.rows[safe: path.row], let ink = section.leaf.ink(row)
+            else { continue }
+            cell.show(marked(ink, row, path.section - 1), setting, section.breaks[path.row])
+        }
+    }
+
+    private func marked(_ ink: Ink, _ row: Row, _ section: Int) -> Ink {
+        guard !finds.isEmpty, case .line(let index) = row else { return ink }
+        var ink = ink
+        ink.finds = finds.lazy.filter { $0.section == section && $0.line == index }.map(\.range)
+        if let found, finds[found].section == section, finds[found].line == index { ink.find = finds[found].range }
+        return ink
+    }
+}
+
+// MARK: The table
+
 extension ReaderController: UITableViewDataSource, UITableViewDelegate {
-    func numberOfSections(in tableView: UITableView) -> Int { sections.count + 1 + (talkSection == nil ? 0 : 1) }
+    func numberOfSections(in tableView: UITableView) -> Int {
+        sections.count + 1 + (talkSection == nil ? 0 : 1) + (folio == nil ? 0 : 1)
+    }
 
     func tableView(_ tableView: UITableView, numberOfRowsInSection section: Int) -> Int {
-        if section == 0 { return numberOfPrefaceRows }
-        return section == talkSection ? folio?.talks.count ?? 0 : sections[section - 1].rows.count
+        switch area(section) {
+        case .preface: fronts.count
+        case .file(let index): sections[index].rows.count
+        case .talks: folio?.talks.count ?? 0
+        case .end: 1
+        }
     }
 
     func tableView(_ tableView: UITableView, cellForRowAt path: IndexPath) -> UITableViewCell {
         if let section = sections[safe: path.section - 1] {
             let row = section.rows[path.row]
             if let ink = section.leaf.ink(row), let cell = dequeue("ink", path) as? InkCell {
-                cell.show(ink, setting, section.breaks[path.row])
+                cell.show(marked(ink, row, path.section - 1), setting, section.breaks[path.row])
+                if ink.isDiscussed {
+                    func goesOn(_ row: Int) -> Bool {
+                        section.rows[safe: row].flatMap(section.leaf.ink)?.isDiscussed == true
+                    }
+                    cell.endRail(above: !goesOn(path.row - 1), below: !goesOn(path.row + 1))
+                }
                 return cell
             }
             if case .gap(let gap) = row, let cell = dequeue("gap", path) as? GapCell {
@@ -755,21 +1340,27 @@ extension ReaderController: UITableViewDataSource, UITableViewDelegate {
         let cell = dequeue("hosted", path)
         (cell as? RailCell)?.hasRail = false
         cell.backgroundColor = Theme.surface
-        if path.section == 0 {
-            host(path.row == 0 ? AnyView(preface) : AnyView(instead), in: cell)
-        } else if path.section == talkSection, let talk = folio?.talks[safe: path.row] {
+        switch area(path.section) {
+        case .preface:
+            switch fronts[safe: path.row] {
+            case .text: host(AnyView(text), in: cell)
+            case .instead, nil: host(AnyView(instead), in: cell)
+            case let part?: host(AnyView(preface(part)), in: cell)
+            }
+        case .end: host(ending, in: cell)
+        case .talks:
+            guard let talk = folio?.talks[safe: path.row] else { break }
             host(AnyView(TalkView(talk: talk, news: model.news, isConversation: true)), in: cell)
-        } else if let section = sections[safe: path.section - 1] {
-            switch section.rows[path.row] {
-            case .talk(let index):
-                cell.backgroundColor = Theme.talk
-                (cell as? RailCell)?.hasRail = true
-                host(AnyView(TalkView(talk: section.leaf.talks[index], news: model.news)), in: cell)
+        case .file(let index):
+            let leaf = sections[index].leaf
+            switch sections[index].rows[path.row] {
+            case .talk(let index): host(AnyView(TalkView(talk: leaf.talks[index], news: model.news)), in: cell)
             case .note(let text):
                 host(
                     AnyView(
                         Text(text).font(.footnote).foregroundStyle(Color.muted).padding(.horizontal, 16)
                             .padding(.vertical, 6).frame(maxWidth: .infinity, alignment: .leading)), in: cell)
+            case .picture: host(AnyView(BlobPicture(place: place(of: leaf))), in: cell)
             case .line, .source, .gap: cell.contentConfiguration = nil
             }
         }
@@ -777,21 +1368,53 @@ extension ReaderController: UITableViewDataSource, UITableViewDelegate {
     }
 
     private func dequeue(_ name: String, _ path: IndexPath) -> UITableViewCell {
-        table.dequeueReusableCell(withIdentifier: name, for: path)
+        let cell = table.dequeueReusableCell(withIdentifier: name, for: path)
+        cell.rest()
+        return cell
     }
 
     private func host(_ view: AnyView, in cell: UITableViewCell) {
-        cell.contentConfiguration = UIHostingConfiguration { view.environment(opened) }
+        let dressed = surroundings.dress(view)
+        cell.contentConfiguration = UIHostingConfiguration { dressed.environment(opened) }
             .margins(.all, 0).minSize(width: 0, height: 0)
     }
 
-    private var preface: some View {
-        Preface(
-            id: id, pull: pull, files: folio?.leaves.count,
-            comments: model.stops.reduce(0) { $0 + $1.talk.comments.total },
-            verdicts: folio?.verdicts ?? [], warnings: folio?.warnings ?? [], trouble: folio == nil ? nil : trouble,
-            isLoading: isLoading, isOffline: isOffline,
-            onTalks: { [weak self] in self?.showComments() }, onRetry: { [weak self] in self?.retry() })
+    @ViewBuilder private func preface(_ part: Front) -> some View {
+        pullPreface(part)
+        changePreface(part)
+    }
+
+    private func pullPreface(_ part: Front) -> PullPreface? {
+        (review as? ReviewModel).map { review in
+            PullPreface(
+                part: part, id: review.id, pull: review.preview, before: review.before, files: folio?.leaves.count,
+                comments: comments, reviewers: reviewers, warnings: folio?.warnings ?? [],
+                trouble: folio == nil ? nil : trouble, isLoading: isLoading, onAspect: surroundings.onAspect,
+                onNews: { [weak self] visit in
+                    guard let self, let head = review.review?.pull.head else { return }
+                    surroundings.open(.diff(.news(review.id, from: visit.head, to: head)))
+                }, onRetry: { [weak self] in self?.retry() })
+        }
+    }
+
+    private func changePreface(_ part: Front) -> ChangePreface? {
+        (review as? DiffModel).map { diff in
+            ChangePreface(
+                part: part, source: diff.source, commits: diff.commits, change: diff.change,
+                trouble: folio == nil ? nil : trouble, isLoading: isLoading,
+                isPrivate: diff.commit.map { pocket.isPrivate($0.project) } ?? false, onAspect: surroundings.onAspect,
+                onRetry: { [weak self] in self?.retry() })
+        }
+    }
+
+    @ViewBuilder private var text: some View {
+        if let pull {
+            // An issue has nothing else to read.
+            Prose(source: pull.body, id: "description", budget: pull.issue == nil ? 420 : .max)
+                .inPreface(bottom: 10)
+        } else if let commit = (review as? DiffModel)?.commit {
+            Prose(source: commit.details.unwrapped, id: "details", budget: 600).inPreface(bottom: 10)
+        }
     }
 
     @ViewBuilder private var instead: some View {
@@ -802,12 +1425,15 @@ extension ReaderController: UITableViewDataSource, UITableViewDelegate {
             Message(
                 title: isOffline ? "You’re Offline" : "Couldn’t Load the Changes",
                 symbol: isOffline ? "wifi.slash" : "exclamationmark.triangle",
-                detail: isOffline ? "This pull request isn’t saved on this iPhone yet." : trouble,
+                detail: isOffline ? "This isn’t saved on this iPhone yet." : trouble,
                 action: ("Try Again", { [weak self] in self?.retry() }),
                 // A guest reaches the limit of GitHub soon and sees nothing that is private.
-                other: pocket.account == nil && !isOffline ? ("Sign In", onSignIn) : nil)
+                other: pocket.account == nil && !isOffline ? ("Sign In", surroundings.onSignIn) : nil
+            )
+            // In the middle of a page that has nothing else.
+            .frame(minHeight: pull == nil && (review as? DiffModel)?.commit == nil ? table.bounds.height * 0.62 : nil)
         } else {
-            CodeBones()
+            CodeBones(since: beginning ?? .now)
         }
     }
 
@@ -824,24 +1450,37 @@ extension ReaderController: UITableViewDataSource, UITableViewDelegate {
     }
 
     private func key(_ path: IndexPath) -> Measure {
-        if path.section == talkSection { return .talk(folio?.talks[safe: path.row]?.id ?? "") }
-        guard let section = sections[safe: path.section - 1] else { return .preface(path.row) }
-        if case .talk(let index)? = section.rows[safe: path.row] { return .talk(section.leaf.talks[index].id) }
-        return .row(section.leaf.id, path.row)
+        switch area(path.section) {
+        case .preface: return .preface(fronts[safe: path.row] ?? .instead)
+        case .talks: return .talk(folio?.talks[safe: path.row]?.id ?? "")
+        case .end: return .end
+        case .file(let index):
+            let section = sections[index]
+            if case .talk(let index)? = section.rows[safe: path.row] { return .talk(section.leaf.talks[index].id) }
+            return .row(section.leaf.id, path.row)
+        }
     }
 
     // A guess from the length of the text, for a row that was never on screen.
     private func estimate(_ path: IndexPath) -> CGFloat {
         let talk: Talk?
-        if path.section == talkSection {
-            talk = folio?.talks[safe: path.row]
-        } else if case .talk(let index)? = sections[safe: path.section - 1]?.rows[safe: path.row] {
-            talk = sections[path.section - 1].leaf.talks[index]
-        } else {
-            return path.section == 0 ? 260 : 36
+        switch area(path.section) {
+        case .preface:
+            switch fronts[safe: path.row] {
+            case .head: return 84
+            case .facts, .notes: return 52
+            case .news: return 72
+            default: return 260
+            }
+        case .end: return 220
+        case .talks: talk = folio?.talks[safe: path.row]
+        case .file(let index):
+            guard case .talk(let talkIndex)? = sections[index].rows[safe: path.row] else { return 36 }
+            talk = sections[index].leaf.talks[talkIndex]
         }
+        if talk?.isResolved == true { return 50 }
         let line = UIFont.preferredFont(forTextStyle: .subheadline).lineHeight + 3
-        let columns = max((view.bounds.width - 30) / (line * 0.37), 10)
+        let columns = max((view.bounds.width - 40) / (line * 0.37), 10)
         return (talk?.comments ?? []).reduce(10) { sum, comment in
             sum + 46 + (CGFloat(min(comment.body.utf8.count, 1600)) / columns).rounded(.up) * line
         }
@@ -854,13 +1493,18 @@ extension ReaderController: UITableViewDataSource, UITableViewDelegate {
         measured[key(path)] = cell.bounds.height
     }
 
+    // No height at all would leave it to the table, which has one of its own.
     func tableView(_ tableView: UITableView, heightForHeaderInSection section: Int) -> CGFloat {
-        section == 0 ? 0 : FileHeader.height
+        switch area(section) {
+        case .file, .talks: FileHeader.height
+        case .preface, .end: .leastNormalMagnitude
+        }
     }
 
     // Some room after an open file, so the title of the next one starts something new.
     func tableView(_ tableView: UITableView, heightForFooterInSection section: Int) -> CGFloat {
-        sections[safe: section - 1]?.leaf.isFolded == false ? 14 : 0
+        if section == 0 { return 6 }
+        return sections[safe: section - 1]?.leaf.isFolded == false ? 14 : .leastNormalMagnitude
     }
 
     func tableView(_ tableView: UITableView, viewForFooterInSection section: Int) -> UIView? { nil }
@@ -868,25 +1512,28 @@ extension ReaderController: UITableViewDataSource, UITableViewDelegate {
     func tableView(_ tableView: UITableView, viewForHeaderInSection section: Int) -> UIView? {
         if section == talkSection {
             let header = tableView.dequeueReusableHeaderFooterView(withIdentifier: "title")
+            header?.rest()
             header?.contentConfiguration = UIHostingConfiguration {
                 Text("Conversation").font(.headline).foregroundStyle(Color.ink)
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+                    .accessibilityAddTraits(.isHeader)
             }
             .margins(.horizontal, 16).margins(.vertical, 0)
-            var plate = UIBackgroundConfiguration.clear()
-            plate.backgroundColor = Theme.raised
-            header?.backgroundConfiguration = plate
+            var ground = UIBackgroundConfiguration.clear()
+            ground.backgroundColor = Theme.surface
+            header?.backgroundConfiguration = ground
             return header
         }
         guard let leaf = sections[safe: section - 1]?.leaf,
             let header = tableView.dequeueReusableHeaderFooterView(withIdentifier: "file") as? FileHeader
         else { return nil }
-        header.show(leaf)
+        header.rest()
+        header.show(leaf, isViewed: viewed.contains(leaf.id))
         header.onTap = { [weak self] in
             guard let self, sections.indices.contains(section - 1) else { return }
             toggle(section - 1)
         }
-        header.menu = { [weak self] in self?.menu(for: section - 1) }
+        header.menu = { [weak self] in self.map { UIMenu($0.acts(on: section - 1)) } }
         return header
     }
 
@@ -911,21 +1558,44 @@ extension ReaderController: UITableViewDataSource, UITableViewDelegate {
         guard let section = sections[safe: path.section - 1] else { return nil }
         let row = section.rows[path.row]
         if case .gap(let gap) = row {
-            return UIContextMenuConfiguration(actionProvider: { [weak self] _ in
-                UIMenu(children: [
-                    UIAction(title: "Show All Lines", image: UIImage(systemName: "arrow.up.and.down")) { _ in
-                        self?.open(gap, in: path.section - 1, whole: true)
-                    },
-                    UIAction(title: "Open Whole File", image: UIImage(systemName: "doc.text")) { _ in
-                        self?.openWhole(section.leaf, at: section.leaf.number(row))
-                    },
-                ])
-            })
+            return UIContextMenuConfiguration(
+                identifier: path as NSIndexPath,
+                actionProvider: { [weak self] _ in
+                    UIMenu([
+                        [
+                            Act("Show All Lines", "arrow.up.and.down") {
+                                self?.open(gap, in: path.section - 1, whole: true)
+                            },
+                            Act("Open Whole File", "doc.text") {
+                                self?.openWhole(section.leaf, at: section.leaf.number(row))
+                            },
+                        ]
+                    ])
+                })
         }
         guard let ink = section.leaf.ink(row) else { return nil }
-        return UIContextMenuConfiguration(actionProvider: { [weak self] _ in
-            self?.menu(for: ink, of: section.leaf, at: path)
-        })
+        let frame = tableView.rectForRow(at: path)
+        let spot = CGPoint(x: point.x - view.safeAreaInsets.left, y: point.y - frame.minY)
+        let word = setting.index(at: spot, of: ink, breaks: section.breaks[path.row]).flatMap(ink.word)
+        return UIContextMenuConfiguration(
+            identifier: path as NSIndexPath,
+            actionProvider: { [weak self] _ in
+                self.map { UIMenu($0.acts(on: ink, of: section.leaf, at: path, word: word)) }
+            })
+    }
+
+    func tableView(
+        _ tableView: UITableView,
+        previewForHighlightingContextMenuWithConfiguration configuration: UIContextMenuConfiguration
+    ) -> UITargetedPreview? {
+        tableView.preview(for: configuration)
+    }
+
+    func tableView(
+        _ tableView: UITableView,
+        previewForDismissingContextMenuWithConfiguration configuration: UIContextMenuConfiguration
+    ) -> UITargetedPreview? {
+        tableView.preview(for: configuration)
     }
 
     func scrollViewDidScroll(_ scrollView: UIScrollView) { report() }
@@ -935,7 +1605,9 @@ extension ReaderController: UITableViewDataSource, UITableViewDelegate {
     }
 
     func scrollViewDidEndDecelerating(_ scrollView: UIScrollView) { settle() }
-    func scrollViewWillBeginDragging(_ scrollView: UIScrollView) { (goal, chosen, landing) = (nil, nil, nil) }
+    func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
+        (goal, chosen, landing, arrival) = (nil, nil, nil, nil)
+    }
     func scrollViewDidEndScrollingAnimation(_ scrollView: UIScrollView) {
         if let goal { move(animated: false, to: goal) }
         settle()
@@ -943,6 +1615,7 @@ extension ReaderController: UITableViewDataSource, UITableViewDelegate {
     func scrollViewDidScrollToTop(_ scrollView: UIScrollView) { settle() }
 
     private func settle() {
+        close()
         takeWaiting()
         remember()
     }

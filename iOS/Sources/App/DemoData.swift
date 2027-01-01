@@ -34,7 +34,7 @@
         ]
         static let large = pull(
             "lumen/gateway", 1201, "Shard the rate limiter by tenant", "priya-nair", hours: 47, checks: .failing,
-            decision: .changesRequested, comments: 112, additions: 2_410, deletions: 1_876)
+            decision: .changesRequested, comments: 112, additions: 296, deletions: 148)
         static let open = [
             pull(
                 "harborworks/tide", 61, "Bump the Swift toolchain to 6.2 and drop the last `@preconcurrency` imports",
@@ -87,37 +87,89 @@
             hours: Double, checks: Checks? = nil, decision: Decision? = nil, comments: Int = 0, additions: Int,
             deletions: Int
         ) -> Pull {
-            Pull(
+            let verdict: Verdict? =
+                decision == .approved ? .approved : decision == .changesRequested ? .changesRequested : nil
+            let name = "jonas-weber"
+            return Pull(
                 id: PullID(project: Project(slug)!, number: number), title: title, body: "", author: author,
                 avatar: picture(author), state: state, updated: now - hours * 3_600,
-                base: "base\(number)", head: "head\(number)", baseBranch: "main",
+                base: id("base\(number)"), head: id("head\(number)"), baseBranch: "main",
                 headBranch:
                     "\(author)/\(title.lowercased().filter { $0.isLetter || $0 == " " }.replacing(" ", with: "-"))",
-                additions: additions, deletions: deletions, fileCount: 7, commentCount: comments, checks: checks,
-                decision: decision)
+                additions: additions, deletions: deletions,
+                fileCount: number == 482 ? 7 : number == 1_201 ? 148 : 4 + number % 3, commentCount: comments,
+                checks: checks,
+                decision: decision,
+                reviewers: number == 482
+                    ? [
+                        Reviewer(name: name, avatar: picture(name), verdict: .approved),
+                        Reviewer(name: "mia-okafor", avatar: picture("mia-okafor"), verdict: .changesRequested),
+                    ] : verdict.map { [Reviewer(name: name, avatar: picture(name), verdict: $0)] },
+                commitCount: number == 482 ? 4 : 2)
         }
 
-        static func copy(_ pull: Pull, body: String? = nil, updated: Date? = nil, files: [ChangedFile]? = nil) -> Pull {
+        static func copy(
+            _ pull: Pull, body: String? = nil, updated: Date? = nil, head: String? = nil, files: [ChangedFile]? = nil
+        ) -> Pull {
             Pull(
                 id: pull.id, title: pull.title, body: body ?? pull.body, author: pull.author, avatar: pull.avatar,
-                state: pull.state, updated: updated ?? pull.updated, base: pull.base, head: pull.head,
+                state: pull.state, updated: updated ?? pull.updated, base: pull.base, head: head ?? pull.head,
                 baseBranch: pull.baseBranch, headBranch: pull.headBranch,
                 additions: files?.reduce(0) { $0 + $1.additions } ?? pull.additions,
                 deletions: files?.reduce(0) { $0 + $1.deletions } ?? pull.deletions,
-                fileCount: files?.count ?? pull.fileCount, commentCount: nil)
+                fileCount: files?.count ?? pull.fileCount, commentCount: nil, checks: pull.checks,
+                commitCount: series(pull.id).count)
         }
 
         static func plain(_ pull: Pull) -> Pull {
             var pull = copy(pull)
             (pull.additions, pull.deletions, pull.fileCount) = (nil, nil, nil)
+            (pull.checks, pull.decision, pull.reviewers, pull.commitCount) = (nil, nil, nil, nil)
             return pull
         }
 
         // MARK: One pull request
 
+        // What it solves, as somebody has told it.
+        static func issue(_ id: PullID) -> Edition? {
+            guard id == PullID(project: main.id.project, number: 311) else { return nil }
+            let said = [
+                talk(
+                    "discussion", 31_101, "noor-h", hours: 170,
+                    "I can see it as well. `onGeometryChange` runs once for each row that disappears, and every one of them moves the page a little."
+                ),
+                talk(
+                    "discussion", 31_102, "mia-okafor", hours: 168,
+                    "Then it has to be a place in the text and not a number of points. @noor-h, do you want to try that?"
+                ),
+                talk("discussion", 31_103, "noor-h", hours: 167, "On it, see #482."),
+            ]
+            let issue = Pull(
+                id: id, title: "The feed jumps to the top when a long thread is collapsed",
+                body: """
+                    ### What happens
+
+                    1. Open a thread with more than 50 replies
+                    2. Scroll to the middle
+                    3. Collapse one of its branches
+
+                    The feed goes back to the first post, and there is no way to find the place again.
+
+                    ### What should happen
+
+                    The line that was being read stays where it is. This used to work in 4.1, so it probably came with \
+                    `ThreadLayout`.
+
+                    > Seen on an iPhone 17 with iOS 26.5, and on an iPhone SE with the largest text.
+                    """, author: "leo-tanaka", avatar: picture("leo-tanaka"), state: .open, updated: now - 167 * 3_600,
+                base: "", head: "", baseBranch: "", headBranch: "", issue: .open)
+            return Edition(
+                pull: issue, changes: Batch(items: [], warnings: []), comments: Batch(items: said, warnings: []))
+        }
+
         static let description = """
             Collapsing a long thread used to throw the reader back to the top of the feed, because the offset was \
-            kept as a number of points and not as a place in the text.
+            kept as a number of points and not as a place in the text. Fixes #311.
 
             `ScrollAnchor` now names the **line at the top** and how far it is from the edge. Restoring it takes one \
             layout pass.
@@ -340,6 +392,10 @@
             Change(path: "docs/scrolling.md", status: .modified, old: guideBefore, new: guideAfter),
         ]
 
+        // What is in the files once the change is in.
+        static let written = Dictionary(
+            uniqueKeysWithValues: changes.filter { $0.status != .removed }.map { ($0.path, $0.new) })
+
         static let sources = Dictionary(
             uniqueKeysWithValues: changes.map { (sha($0.path), $0.status == .removed ? $0.old : $0.new) })
 
@@ -362,8 +418,12 @@
             let deletions = (pull.deletions ?? 0) - files.reduce(0) { $0 + $1.deletions }
             return files + [
                 ChangedFile(
+                    path: timeline, previousPath: nil, sha: Self.id(timeline), status: .added, additions: 0,
+                    deletions: 0,
+                    patch: nil),
+                ChangedFile(
                     path: "Tests/Fixtures/Feed.json", previousPath: nil, sha: sha("Feed.json"), status: .modified,
-                    additions: max(additions, 0), deletions: max(deletions, 0), patch: nil)
+                    additions: max(additions, 0), deletions: max(deletions, 0), patch: nil),
             ]
         }
 

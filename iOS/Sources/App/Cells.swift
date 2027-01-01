@@ -28,8 +28,53 @@ final class InkView: UIView {
     }
 }
 
-// The bar beside lines that are talked about goes on beside the talk itself.
+// The ground of what stands between the code: the title of a file, or lines that are left out. It lights up at once and
+// takes its time to go out.
+final class Plate: UIView {
+    private let color: UIColor
+
+    init(_ color: UIColor, radius: CGFloat) {
+        self.color = color
+        super.init(frame: .zero)
+        backgroundColor = color
+        layer.cornerRadius = radius
+        layer.cornerCurve = .continuous
+        isUserInteractionEnabled = false
+        translatesAutoresizingMaskIntoConstraints = false
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    var isLit = false {
+        didSet {
+            guard isLit != oldValue else { return }
+            layer.removeAnimation(forKey: "backgroundColor")
+            guard !isLit else {
+                backgroundColor = Theme.hover
+                return
+            }
+            UIView.animate(withDuration: 0.4, delay: 0, options: [.curveEaseOut, .allowUserInteraction]) {
+                self.backgroundColor = self.color
+            }
+        }
+    }
+
+    // As far from the edges as the rows of a list light up.
+    func fill(_ view: UIView, _ gap: CGFloat) {
+        view.insertSubview(self, at: 0)
+        NSLayoutConstraint.activate([
+            leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 8),
+            trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -8),
+            topAnchor.constraint(equalTo: view.topAnchor, constant: gap),
+            bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -gap),
+        ])
+    }
+}
+
+// A row that can have a bar beside it, for the lines that are talked about.
 class RailCell: UITableViewCell {
+    // How what it shows is cut out of the page.
+    var shape: (gap: CGSize, radius: CGFloat) { (CGSize(width: 8, height: 5), 16) }
     private let rail = UIView()
 
     override init(style: UITableViewCell.CellStyle, reuseIdentifier: String?) {
@@ -47,16 +92,49 @@ class RailCell: UITableViewCell {
         set { rail.isHidden = !newValue }
     }
 
+    // The bar goes on beside the next line that is talked about, and is round where it ends.
+    func endRail(above: Bool, below: Bool) {
+        rail.layer.cornerRadius = above || below ? 3 : 0
+        rail.layer.maskedCorners = CACornerMask(
+            (above ? [.layerMaxXMinYCorner] : []) + (below ? [.layerMaxXMaxYCorner] : []))
+    }
+
     override func layoutSubviews() {
         super.layoutSubviews()
         rail.frame = CGRect(x: safeAreaInsets.left, y: 0, width: 3, height: bounds.height)
         bringSubviewToFront(rail)
     }
 
+    private var past: UIView?
+
+    // Goes over from what it showed before to what it shows now, also where it has become larger.
+    func dissolve(from picture: UIView) {
+        past?.removeFromSuperview()
+        let past = UIView(frame: bounds)
+        past.backgroundColor = backgroundColor
+        past.isUserInteractionEnabled = false
+        past.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        past.addSubview(picture)
+        addSubview(past)
+        self.past = past
+        UIView.animate(withDuration: 0.25, delay: 0, options: [.curveEaseOut, .allowUserInteraction]) {
+            past.alpha = 0
+        } completion: { _ in
+            past.removeFromSuperview()
+        }
+    }
+
+    override func prepareForReuse() {
+        super.prepareForReuse()
+        past?.removeFromSuperview()
+    }
+
     // Shows where a jump has landed.
     func flash() {
-        let light = UIView(frame: bounds)
+        let light = UIView(frame: contentView.frame.insetBy(dx: shape.gap.width, dy: shape.gap.height))
         light.backgroundColor = Theme.attention.withAlphaComponent(0.22)
+        light.layer.cornerRadius = shape.radius
+        light.layer.cornerCurve = .continuous
         light.isUserInteractionEnabled = false
         light.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         addSubview(light)
@@ -69,6 +147,7 @@ class RailCell: UITableViewCell {
 }
 
 final class InkCell: RailCell {
+    override var shape: (gap: CGSize, radius: CGFloat) { (CGSize(width: 4, height: 0), 6) }
     private let page = InkView()
 
     override init(style: UITableViewCell.CellStyle, reuseIdentifier: String?) {
@@ -99,6 +178,7 @@ final class InkCell: RailCell {
 
 // Stands for the unchanged lines between two places of a change, and opens them where they are.
 final class GapCell: UITableViewCell {
+    let plate = Plate(Theme.gap, radius: 12)
     private let symbol = UIImageView()
     private let label = UILabel()
     private let file = UIButton(type: .system)
@@ -106,14 +186,13 @@ final class GapCell: UITableViewCell {
     var onFile: () -> Void = {}
 
     static var font: UIFont { Theme.font(12.5, .medium, limit: 22) }
-    static var height: CGFloat { max(36, (font.lineHeight + 18).rounded()) }
+    static var height: CGFloat { max(40, (font.lineHeight + 22).rounded()) }
 
     override init(style: UITableViewCell.CellStyle, reuseIdentifier: String?) {
         super.init(style: style, reuseIdentifier: reuseIdentifier)
-        backgroundColor = Theme.gap
-        let pressed = UIView()
-        pressed.backgroundColor = Theme.hover
-        selectedBackgroundView = pressed
+        backgroundColor = Theme.surface
+        selectionStyle = .none
+        plate.fill(contentView, 4)
         symbol.tintColor = Theme.secondary
         symbol.contentMode = .center
         symbol.preferredSymbolConfiguration = UIImage.SymbolConfiguration(pointSize: 11, weight: .semibold)
@@ -131,7 +210,7 @@ final class GapCell: UITableViewCell {
             contentView.addSubview(view)
         }
         NSLayoutConstraint.activate([
-            symbol.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 8),
+            symbol.leadingAnchor.constraint(equalTo: plate.leadingAnchor, constant: 7),
             symbol.widthAnchor.constraint(equalToConstant: 22),
             symbol.centerYAnchor.constraint(equalTo: contentView.centerYAnchor),
             spinner.centerXAnchor.constraint(equalTo: symbol.centerXAnchor),
@@ -139,14 +218,19 @@ final class GapCell: UITableViewCell {
             label.leadingAnchor.constraint(equalTo: symbol.trailingAnchor, constant: 8),
             label.centerYAnchor.constraint(equalTo: contentView.centerYAnchor),
             label.trailingAnchor.constraint(equalTo: file.leadingAnchor, constant: -4),
-            file.trailingAnchor.constraint(equalTo: contentView.trailingAnchor),
-            file.widthAnchor.constraint(equalToConstant: 48),
+            file.trailingAnchor.constraint(equalTo: plate.trailingAnchor),
+            file.widthAnchor.constraint(equalToConstant: 46),
             file.topAnchor.constraint(equalTo: contentView.topAnchor),
             file.bottomAnchor.constraint(equalTo: contentView.bottomAnchor),
         ])
     }
 
     required init?(coder: NSCoder) { fatalError() }
+
+    override func setHighlighted(_ isHighlighted: Bool, animated: Bool) {
+        super.setHighlighted(isHighlighted, animated: animated)
+        plate.isLit = isHighlighted
+    }
 
     func show(count: Int?, scope: String, isBusy: Bool, hasFailed: Bool) {
         let title =
@@ -161,7 +245,7 @@ final class GapCell: UITableViewCell {
                     string: "   \(scope)",
                     attributes: [
                         .font: UIFont.monospacedSystemFont(ofSize: Self.font.pointSize - 1.5, weight: .regular),
-                        .foregroundColor: Theme.faint,
+                        .foregroundColor: Theme.secondary,
                     ]))
         }
         label.attributedText = text
@@ -185,11 +269,13 @@ final class GapCell: UITableViewCell {
 
 final class FileHeader: UITableViewHeaderFooterView {
     private let mark = MarkImageView()
+    // Stands in its place once the file was put away.
+    private let check = UIImageView(image: UIImage(systemName: "checkmark.circle.fill"))
     private let name = UILabel()
     private let folder = UILabel()
     private let delta = UILabel()
     private let chevron = UIImageView()
-    private let line = UIView()
+    private let plate = Plate(Theme.raised, radius: 14)
     var onTap: () -> Void = {}
     var menu: () -> UIMenu? = { nil }
 
@@ -199,10 +285,13 @@ final class FileHeader: UITableViewHeaderFooterView {
 
     override init(reuseIdentifier: String?) {
         super.init(reuseIdentifier: reuseIdentifier)
-        let plate = UIView()
-        plate.backgroundColor = Theme.raised
-        backgroundView = plate
-        name.textColor = Theme.text
+        // It stays at the top while the code passes under it.
+        let ground = UIView()
+        ground.backgroundColor = Theme.surface
+        backgroundView = ground
+        plate.fill(contentView, 3)
+        check.tintColor = Theme.added
+        check.contentMode = .scaleAspectFit
         name.lineBreakMode = .byTruncatingMiddle
         folder.textColor = Theme.secondary
         folder.lineBreakMode = .byTruncatingHead
@@ -212,31 +301,30 @@ final class FileHeader: UITableViewHeaderFooterView {
         chevron.preferredSymbolConfiguration = UIImage.SymbolConfiguration(pointSize: 11, weight: .semibold)
         chevron.tintColor = Theme.faint
         chevron.contentMode = .center
-        line.backgroundColor = Theme.line
         let titles = UIStackView(arrangedSubviews: [name, folder])
         titles.axis = .vertical
         titles.spacing = 1
-        for view in [mark, titles, delta, chevron, line] {
+        for view in [mark, check, titles, delta, chevron] {
             view.translatesAutoresizingMaskIntoConstraints = false
             contentView.addSubview(view)
         }
         NSLayoutConstraint.activate([
-            mark.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 12),
+            mark.leadingAnchor.constraint(equalTo: plate.leadingAnchor, constant: 11),
             mark.widthAnchor.constraint(equalToConstant: 16),
             mark.heightAnchor.constraint(equalToConstant: 16),
             mark.centerYAnchor.constraint(equalTo: contentView.centerYAnchor),
-            titles.leadingAnchor.constraint(equalTo: mark.trailingAnchor, constant: 11),
+            check.centerXAnchor.constraint(equalTo: mark.centerXAnchor),
+            check.centerYAnchor.constraint(equalTo: mark.centerYAnchor),
+            check.widthAnchor.constraint(equalToConstant: 19),
+            check.heightAnchor.constraint(equalToConstant: 19),
+            titles.leadingAnchor.constraint(equalTo: mark.trailingAnchor, constant: 10),
             titles.centerYAnchor.constraint(equalTo: contentView.centerYAnchor),
             delta.leadingAnchor.constraint(equalTo: titles.trailingAnchor, constant: 10),
             delta.centerYAnchor.constraint(equalTo: contentView.centerYAnchor),
             chevron.leadingAnchor.constraint(equalTo: delta.trailingAnchor, constant: 6),
-            chevron.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -8),
+            chevron.trailingAnchor.constraint(equalTo: plate.trailingAnchor, constant: -8),
             chevron.widthAnchor.constraint(equalToConstant: 20),
             chevron.centerYAnchor.constraint(equalTo: contentView.centerYAnchor),
-            line.leadingAnchor.constraint(equalTo: leadingAnchor),
-            line.trailingAnchor.constraint(equalTo: trailingAnchor),
-            line.bottomAnchor.constraint(equalTo: bottomAnchor),
-            line.heightAnchor.constraint(equalToConstant: 0.5),
         ])
         contentView.addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(tap)))
         contentView.addInteraction(UIContextMenuInteraction(delegate: self))
@@ -246,9 +334,11 @@ final class FileHeader: UITableViewHeaderFooterView {
 
     required init?(coder: NSCoder) { fatalError() }
 
-    func show(_ leaf: Leaf) {
-        mark.isHidden = false
+    func show(_ leaf: Leaf, isViewed: Bool) {
         mark.status = leaf.file.status
+        check.isHidden = !isViewed
+        mark.isHidden = isViewed
+        name.textColor = isViewed ? Theme.secondary : Theme.text
         (name.font, folder.font) = (Self.nameFont, Self.folderFont)
         name.text = leaf.name
         folder.text = leaf.folder
@@ -265,7 +355,8 @@ final class FileHeader: UITableViewHeaderFooterView {
         delta.attributedText = text
         turn(leaf.isFolded, animated: false)
         contentView.accessibilityLabel =
-            "\(leaf.name), \(leaf.file.status.title), \(leaf.file.additions) added, \(leaf.file.deletions) removed"
+            (isViewed ? "Viewed, " : "")
+            + "\(leaf.name), \(leaf.file.status.title), \(leaf.file.additions) added, \(leaf.file.deletions) removed"
         contentView.accessibilityHint = leaf.folder
     }
 
@@ -279,6 +370,21 @@ final class FileHeader: UITableViewHeaderFooterView {
     }
 
     @objc private func tap() { onTap() }
+
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
+        super.touchesBegan(touches, with: event)
+        plate.isLit = true
+    }
+
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
+        super.touchesEnded(touches, with: event)
+        plate.isLit = false
+    }
+
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
+        super.touchesCancelled(touches, with: event)
+        plate.isLit = false
+    }
 }
 
 extension FileHeader: UIContextMenuInteractionDelegate {
@@ -287,5 +393,38 @@ extension FileHeader: UIContextMenuInteractionDelegate {
     ) -> UIContextMenuConfiguration? {
         guard let menu = menu() else { return nil }
         return UIContextMenuConfiguration(actionProvider: { _ in menu })
+    }
+
+    func contextMenuInteraction(
+        _ interaction: UIContextMenuInteraction, configuration: UIContextMenuConfiguration,
+        highlightPreviewForItemWithIdentifier identifier: any NSCopying
+    ) -> UITargetedPreview? {
+        contentView.preview(plate.frame, radius: 14, on: Theme.raised)
+    }
+}
+
+extension UIView {
+    // What is lifted off the page for a menu, in the shape that it has there.
+    func preview(_ part: CGRect, radius: CGFloat, on color: UIColor) -> UITargetedPreview {
+        let look = UIPreviewParameters()
+        look.visiblePath = UIBezierPath(roundedRect: part, cornerRadius: radius)
+        look.backgroundColor = color
+        return UITargetedPreview(view: self, parameters: look)
+    }
+}
+
+extension UITableView {
+    // The same for a line of code, or for lines that are left out. The menu is named after the row.
+    func preview(for menu: UIContextMenuConfiguration) -> UITargetedPreview? {
+        guard let path = menu.identifier as? NSIndexPath, let cell = cellForRow(at: path as IndexPath),
+            cell.window != nil
+        else { return nil }
+        if let gap = cell as? GapCell {
+            return gap.contentView.preview(gap.plate.frame, radius: gap.plate.layer.cornerRadius, on: Theme.gap)
+        }
+        guard let line = cell as? InkCell else { return nil }
+        return line.contentView.preview(
+            line.contentView.bounds.insetBy(dx: line.shape.gap.width, dy: 0), radius: 10,
+            on: line.backgroundColor ?? Theme.surface)
     }
 }

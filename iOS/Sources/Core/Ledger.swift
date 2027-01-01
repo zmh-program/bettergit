@@ -4,6 +4,12 @@ import Observation
 // What was read and what is done, on this phone alone. GitHub is never told.
 @MainActor @Observable
 final class Ledger {
+    // What the newest commit was at a visit.
+    struct Visit: Codable, Equatable, Sendable {
+        let head: String
+        var date: Date?
+    }
+
     struct Record: Codable, Equatable {
         // The newest state of the pull request that was shown.
         var updated: Date?
@@ -17,6 +23,22 @@ final class Ledger {
         var done: Date?
         // When it was marked as unread, to come back to it.
         var marked: Date?
+        // What was there before new commits came, until they were looked at.
+        var before: Visit?
+
+        // The commits that come while others still wait to be read join them.
+        fileprivate mutating func see(_ head: String) {
+            if let old = self.head, old != head, before == nil { before = Visit(head: old, date: read ?? opened) }
+            if before?.head == head { before = nil }
+            self.head = head
+        }
+
+        // The same for a version that is on the page already and noted in a moment.
+        func before(_ head: String) -> Visit? {
+            var next = self
+            if !head.isEmpty { next.see(head) }
+            return next.before
+        }
 
         fileprivate var touched: Date {
             [read, opened, done, marked, updated].compactMap { $0 }.max() ?? .distantPast
@@ -65,11 +87,26 @@ final class Ledger {
         change(pull.id) { record in
             record.updated = max(record.updated ?? .distantPast, pull.updated)
             record.marked = nil
-            if !pull.head.isEmpty { record.head = pull.head }
+            if !pull.head.isEmpty { record.see(pull.head) }
             if let comments { record.total = comments }
             if let date { record.read = max(record.read ?? .distantPast, date) }
         }
     }
+
+    // What came since the last visit was looked at.
+    func catchUp(_ id: PullID) { change(id) { $0.before = nil } }
+
+    // A project is kept like its pull requests, by the newest commit that was listed.
+    subscript(project: Project) -> Record? { records[project.id] }
+
+    func see(_ project: Project, head: String, now: Date = .now) {
+        change(project.id) { record in
+            record.see(head)
+            record.read = now
+        }
+    }
+
+    func catchUp(_ project: Project) { change(project.id) { $0.before = nil } }
 
     func markRead(_ pulls: [Pull]) {
         change(pulls.map(\.id.id)) { records in
@@ -103,11 +140,13 @@ final class Ledger {
         }
     }
 
-    private func change(_ id: PullID, _ edit: (inout Record) -> Void) {
-        change([id.id]) { records in
-            var record = records[id.id] ?? Record()
+    private func change(_ id: PullID, _ edit: (inout Record) -> Void) { change(id.id, edit) }
+
+    private func change(_ id: String, _ edit: (inout Record) -> Void) {
+        change([id]) { records in
+            var record = records[id] ?? Record()
             edit(&record)
-            records[id.id] = record
+            records[id] = record
         }
     }
 

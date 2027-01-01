@@ -48,6 +48,11 @@ final class InboxModel {
         return everything.contains { $0.pulls.contains(where: ledger.isDone) }
     }
 
+    func holds(_ id: PullID) -> Bool { everything.contains { $0.pulls.contains { $0.id == id } } }
+
+    // What is left to read once this one is done.
+    func next(after id: PullID) -> Pull? { unread.first { $0.id != id } }
+
     func opened(_ id: PullID) {
         if showsUnreadOnly { lingering.insert(id) }
     }

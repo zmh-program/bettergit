@@ -1,5 +1,6 @@
 import AuthenticationServices
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct SignInSheet: View {
     @Environment(Pocket.self) private var pocket
@@ -44,20 +45,18 @@ struct SignInLabel: View {
     }
 }
 
-// Pages for making a token. Repository access is the one thing that an address can't fill in.
-private enum TokenPage {
-    static let readOnly = page(
-        "personal-access-tokens/new",
-        [
-            "name": "Better Git for iPhone", "description": "Reads pull requests on this iPhone. It can’t write.",
-            "expires_in": "90", "contents": "read", "pull_requests": "read", "issues": "read", "metadata": "read",
-        ])
-    static let classic = page("tokens/new", ["scopes": "repo,read:org", "description": "Better Git for iPhone"])
+// GitHub's form for a token, filled in. Repository access is the one thing that an address can't choose.
+private let tokenPage = URL(string: "https://github.com/settings/personal-access-tokens/new")!.appending(
+    queryItems: [
+        URLQueryItem(name: "name", value: "Better Git for iPhone"),
+        URLQueryItem(name: "description", value: "Reads code and reviews on this iPhone. It can’t write."),
+        URLQueryItem(name: "expires_in", value: "90"),
+    ] + Registration.permissions)
 
-    private static func page(_ path: String, _ values: [String: String]) -> URL {
-        URL(string: "https://github.com/settings/\(path)")!
-            .appending(queryItems: values.sorted { $0.key < $1.key }.map(URLQueryItem.init))
-    }
+// What there is to tell about a sign-in that failed.
+func explained(_ error: any Error) -> String {
+    error as? ReaderError == .offline
+        ? "You’re offline. Connect to the internet and try again." : error.localizedDescription
 }
 
 struct SignInPage: View {
@@ -77,12 +76,18 @@ struct SignInPage: View {
     // Counts the codes that were asked for.
     @State private var attempt = 0
     @State private var usesToken = false
+    // Nobody told the app of this sign-in yet what it may read.
+    @State private var choice: URL?
 
     var body: some View {
         Group {
-            if let guest { Greeting(account: guest) } else { steps }
+            if let guest {
+                Greeting(account: guest, onChoose: choice.map { page in { choose(on: page) } }) { dismiss() }
+            } else {
+                steps
+            }
         }
-        .task(id: attempt) { await connect() }
+        .task(id: "\(pocket.app?.client ?? "") \(attempt)") { await connect() }
         .navigationTitle(guest == nil ? title : "")
         .navigationBarTitleDisplayMode(.inline)
         .sensoryFeedback(.success, trigger: guest) { $1 != nil }
@@ -90,20 +95,32 @@ struct SignInPage: View {
         .onDisappear {
             job?.cancel()
             web.close()
+            text = ""
         }
     }
 
     private var steps: some View {
         Form {
-            if pocket.flow != nil {
+            if let app = pocket.app {
                 Section {
                     CodeCard(code: code, refusal: refusal, onOpen: enter) { attempt += 1 }
+                } footer: {
+                    Text(
+                        pocket.ownApp == nil
+                            ? "You sign in through the GitHub App “\(app.title)”. It can only read. Whoever manages it can also read the repositories it’s installed on."
+                            : "You sign in through your GitHub App “\(app.title)”.")
                 }
             }
-            if pocket.flow == nil || usesToken {
-                tokenSteps
-            } else {
-                Section { Button("Use a Token Instead") { withAnimation { usesToken = true } } }
+            if pocket.app == nil || usesToken { tokenSteps }
+            Section {
+                if pocket.app != nil, !usesToken {
+                    Button("Use a Token Instead") { withAnimation { usesToken = true } }
+                }
+                NavigationLink(pocket.ownApp == nil ? "Use Your Own GitHub App" : "Your GitHub App") { OwnAppPage() }
+            } footer: {
+                if pocket.app == nil || usesToken {
+                    Text("A token reads one account or organization. An app of your own reads all you install it on.")
+                }
             }
         }
         .hidesUnderBar(.systemGroupedBackground)
@@ -123,37 +140,56 @@ struct SignInPage: View {
     // MARK: With a code
 
     private func connect() async {
-        guard let flow = pocket.flow else { return }
         (code, refusal) = (nil, nil)
+        guard let app = pocket.app else { return }
+        let flow = pocket.flow(app)
         do {
             let next = try await flow.code()
             code = next
             let grant = try await flow.grant(for: next)
             web.close()
-            try await pocket.signIn(grant) { await question.ask($0) }
+            try await pocket.signIn(grant, through: app) { await question.ask($0) }
             try await greet()
         } catch is CancellationError {
             if !Task.isCancelled { refusal = "You’re still signed in as \(pocket.account?.name ?? "")." }
         } catch {
             web.close()
-            refusal = explain(error)
+            let isBroken = [.disabled, .unknown].contains(error as? DeviceFlow.Failure)
+            // Only its owner can do something about that.
+            refusal = explained(isBroken && pocket.ownApp == nil ? DeviceFlow.Failure.unavailable : error)
         }
     }
 
+    // The code stays on this phone and leaves the clipboard when it no longer counts.
     private func enter(_ code: DeviceFlow.Code) {
-        UIPasteboard.general.string = code.user
+        UIPasteboard.general.setItems(
+            [[UTType.utf8PlainText.identifier: code.user]],
+            options: [.localOnly: true, .expirationDate: code.expires])
         web.open(code.page) {}
     }
 
     private func greet() async throws {
         withAnimation { guest = pocket.account }
+        // The answer comes while there is something else to look at. Nobody waits for a slow one.
+        let asks = Task { await pocket.needsChoice() }
+        let limit = Task {
+            try await Task.sleep(for: .seconds(4))
+            asks.cancel()
+        }
+        defer { limit.cancel() }
         try await Task.sleep(for: .seconds(1.3))
-        dismiss()
+        if await asks.value, let page = pocket.choicePage {
+            withAnimation { choice = page }
+        } else {
+            dismiss()
+        }
     }
 
-    private func explain(_ error: any Error) -> String {
-        error as? ReaderError == .offline
-            ? "You’re offline. Connect to the internet and try again." : error.localizedDescription
+    private func choose(on page: URL) {
+        web.open(page) {
+            pocket.noteChoice()
+            dismiss()
+        }
     }
 
     // MARK: With a token
@@ -166,7 +202,7 @@ struct SignInPage: View {
                     "GitHub opens with the permissions filled in. Choose “All repositories”, generate the token and copy it."
             )
             Button {
-                open(TokenPage.readOnly)
+                web.open(tokenPage) { clipboard.look() }
             } label: {
                 PageLabel(title: "Create Token on GitHub")
             }
@@ -175,46 +211,30 @@ struct SignInPage: View {
         Section {
             Step(
                 number: 2, title: "Paste the Token",
-                text: "It’s kept in the Keychain of this iPhone and only sent to GitHub.")
-            if isBusy {
-                HStack(spacing: 12) {
-                    ProgressView()
-                    Text("Checking with GitHub…").foregroundStyle(.secondary)
-                }
-                .frame(minHeight: 34)
-                .inStep()
-            } else {
-                field.inStep()
-            }
-            if let trouble {
-                Label(trouble, systemImage: "exclamationmark.triangle").font(.footnote)
-                    .foregroundStyle(Color.removed).inStep()
-            }
-        } footer: {
-            Text(
-                "This token reads one account or organization. If you need several, create a [classic token](\(TokenPage.classic.absoluteString)) instead. GitHub lets those write as well, but Better Git never does."
+                text:
+                    "It’s kept in the Keychain of this iPhone and only sent to GitHub. The Paste button also clears it from the clipboard."
             )
-            .environment(
-                \.openURL,
-                OpenURLAction { url in
-                    open(url)
-                    return .handled
-                })
+            VStack(alignment: .leading, spacing: 10) {
+                if isBusy { Checking() } else { field }
+                if let trouble { Trouble(text: trouble) }
+            }
+            .inStep()
         }
     }
 
     private var field: some View {
         HStack(spacing: 8) {
-            TextField("github_pat_…", text: $text)
+            // Nobody reads it over a shoulder or in a picture of the screen, and no keyboard learns it.
+            SecureField("github_pat_…", text: $text)
                 .textInputAutocapitalization(.never).autocorrectionDisabled().keyboardType(.asciiCapable)
-                .submitLabel(.go).privacySensitive()
+                .submitLabel(.go).privacySensitive().accessibilityLabel("Token")
                 .onSubmit { signIn(text) }
                 .onChange(of: text) { if !text.isEmpty { trouble = nil } }
             if text.isEmpty {
                 // With nothing to paste it would only stand there and look broken.
                 if clipboard.hasText {
                     PasteButton(payloadType: String.self) { items in
-                        Task { @MainActor in signIn(items.first ?? "") }
+                        Task { @MainActor in signIn(items.first ?? "", pasted: UIPasteboard.general.changeCount) }
                     }
                     .buttonBorderShape(.capsule).tint(Color.filled)
                 }
@@ -224,9 +244,8 @@ struct SignInPage: View {
         }
     }
 
-    private func open(_ url: URL) { web.open(url) { clipboard.look() } }
-
-    private func signIn(_ token: String) {
+    // What was pasted leaves the clipboard once it is in the Keychain, unless something else was copied since then.
+    private func signIn(_ token: String, pasted: Int? = nil) {
         guard !isBusy else { return }
         (isBusy, trouble) = (true, nil)
         job = Task {
@@ -234,12 +253,13 @@ struct SignInPage: View {
             do {
                 try await pocket.signIn(token: token) { await question.ask($0) }
                 text = ""
+                if let pasted, UIPasteboard.general.changeCount == pasted { UIPasteboard.general.items = [] }
                 try await greet()
             } catch is CancellationError {
             } catch ReaderError.rejected {
                 trouble = "GitHub doesn’t accept this token. Copy it again, or create a new one."
             } catch {
-                trouble = explain(error)
+                trouble = explained(error)
             }
         }
     }
@@ -295,7 +315,31 @@ private struct CodeCard: View {
     }
 }
 
-private struct Step: View {
+struct Checking: View {
+    var body: some View {
+        HStack(spacing: 12) {
+            ProgressView()
+            Text("Checking with GitHub…").foregroundStyle(.secondary)
+        }
+        .frame(minHeight: 34)
+        .accessibilityElement(children: .combine)
+    }
+}
+
+struct Trouble: View {
+    let text: String
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 6) {
+            Image(systemName: "exclamationmark.triangle").accessibilityHidden(true)
+            Text(text).fixedSize(horizontal: false, vertical: true)
+        }
+        .font(.footnote).foregroundStyle(Color.removed).padding(.bottom, 4)
+    }
+}
+
+// One part of what the person does on GitHub and here.
+struct Step: View {
     let number: Int
     let title, text: String
     @Environment(\.dynamicTypeSize) private var size
@@ -327,34 +371,51 @@ private struct StepColumn: ViewModifier {
     @ScaledMetric(relativeTo: .title3) private var width = Self.width
 
     func body(content: Content) -> some View {
-        content.padding(.leading, size.isAccessibilitySize ? 0 : width + Self.spacing)
+        // The line above and below would start at the first text otherwise, which can be that of a button.
+        content.alignmentGuide(.listRowSeparatorLeading) { $0[.leading] }
+            .padding(.leading, size.isAccessibilitySize ? 0 : width + Self.spacing)
     }
 }
 
 extension View {
-    fileprivate func inStep() -> some View { modifier(StepColumn()) }
+    func inStep() -> some View { modifier(StepColumn()) }
 }
 
-// Shows for a moment whom GitHub knows this as.
+// Shows for a moment whom GitHub knows this as. It stays as long as there is something left to choose.
 private struct Greeting: View {
     let account: Account
+    var onChoose: (() -> Void)?
+    let onClose: () -> Void
 
     var body: some View {
-        VStack(spacing: 16) {
-            Avatar(name: account.name, url: account.picture, size: 88)
-                .overlay(alignment: .bottomTrailing) {
-                    Image(systemName: "checkmark.circle.fill").font(.title).foregroundStyle(.white, Color.added)
+        VStack(spacing: 32) {
+            VStack(spacing: 16) {
+                Avatar(name: account.name, url: account.picture, size: 88)
+                    .overlay(alignment: .bottomTrailing) {
+                        Image(systemName: "checkmark.circle.fill").font(.title).foregroundStyle(.white, Color.added)
+                    }
+                VStack(spacing: 4) {
+                    Text(account.fullName ?? account.name).font(.title2.bold())
+                    Text("Signed in as \(account.name)").foregroundStyle(.secondary)
                 }
-            VStack(spacing: 4) {
-                Text(account.fullName ?? account.name).font(.title2.bold())
-                Text("Signed in as \(account.name)").foregroundStyle(.secondary)
             }
-            .multilineTextAlignment(.center)
+            .accessibilityElement(children: .combine)
+            if let onChoose {
+                VStack(spacing: 12) {
+                    Text("Choose the repositories that Better Git may read. Until then, it only sees public ones.")
+                        .font(.subheadline).foregroundStyle(.secondary).padding(.bottom, 8)
+                    Button(action: onChoose) { Text("Choose on GitHub").frame(maxWidth: .infinity) }.prominent()
+                    Button(action: onClose) { Text("Not Now").frame(maxWidth: .infinity) }.buttonStyle(.borderless)
+                }
+                .controlSize(.large)
+                .frame(maxWidth: 360)
+                .transition(.opacity)
+            }
         }
+        .multilineTextAlignment(.center)
         .padding(32)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color(.systemGroupedBackground))
-        .accessibilityElement(children: .combine)
     }
 }
 

@@ -117,35 +117,19 @@ private final class Script: Sendable {
     @Test func aPageElsewhereIsNotOpened() async {
         for answer in [
             Script.device.replacing("https://github.com", with: "https://github.com.example.org"),
-            Script.device.replacing("https:", with: "http:"), #"{"error":"device_flow_disabled"}"#, "{}",
+            Script.device.replacing("https:", with: "http:"), #"{"error":"unsupported"}"#, "{}",
         ] {
             await #expect(throws: DeviceFlow.Failure.unavailable) { try await Script(answer).flow.code() }
         }
     }
 
-    @Test func anAppLeadsToItsOwnInstallation() {
-        #expect(
-            DeviceFlow.installation(of: "better-git")
-                == URL(string: "https://github.com/apps/better-git/installations/new"))
-        for name in ["", "two words", "../settings", "a/b", "a?b", "$(NAME)"] {
-            #expect(DeviceFlow.installation(of: name) == nil)
+    @Test func whatIsWrongWithAnAppIsTold() async {
+        await #expect(throws: DeviceFlow.Failure.disabled) {
+            try await Script(#"{"error":"device_flow_disabled"}"#).flow.code()
         }
-    }
-
-    @Test @MainActor func onlyASignInThroughTheAppChoosesRepositories() async throws {
-        let page = DeviceFlow.installation(of: "better-git")
-        for (token, expected) in [
-            ("ghu_a", page), ("gho_a", nil), ("ghp_a", nil), ("github_pat_a", nil), (nil, nil),
-        ] {
-            try await exercise(token.map { #"{"name":"reader","token":"\#($0)","scope":"one"}"# }) { phone in
-                let pocket = phone.launch(flow: nil, installation: page) { [api = phone.api] _, _ in api }
-                #expect(await pocket.ready())
-                #expect(pocket.choicePage == expected)
-                let other = phone.launch()
-                #expect(await other.ready())
-                #expect(other.choicePage == nil)
-            }
-        }
+        // GitHub has no page for an app that it doesn't know.
+        await #expect(throws: DeviceFlow.Failure.unknown) { try await Script([.failure(.missing)]).flow.code() }
+        await #expect(throws: ReaderError.offline) { try await Script([.failure(.offline)]).flow.code() }
     }
 
     @Test func nobodyIsAskedAfterThePageWasLeft() async {
@@ -175,6 +159,16 @@ private final class Script: Sendable {
         await #expect(throws: ReaderError.self) {
             try await GitHub.authorize("elsewhere", [:], session: Self.session)
         }
+    }
+
+    // GitHub turns these down with a failure, and only what comes with that says what to do.
+    @Test func whyAnAppIsTurnedDownIsRead() async {
+        func flow(_ client: String) -> DeviceFlow {
+            DeviceFlow(client: client) { try await GitHub.authorize($0, $1, session: Self.session) }
+        }
+        await #expect(throws: DeviceFlow.Failure.disabled) { try await flow("Iv1.off").code() }
+        await #expect(throws: DeviceFlow.Failure.unknown) { try await flow("Iv1.gone").code() }
+        await #expect(throws: ReaderError.rejected) { try await flow("Iv1.gone").renewed("ghr_a") }
     }
 
     @Test func aTokenThatRanOutIsExchangedAndNeverSent() async throws {
@@ -226,7 +220,7 @@ private final class Script: Sendable {
                 request.value(forHTTPHeaderField: "Accept") == "application/json",
                 request.value(forHTTPHeaderField: "Content-Type") == "application/x-www-form-urlencoded"
             else { return finish("", status: 418) }
-            guard url.path() == "/login/oauth/access_token" else {
+            guard ["/login/oauth/access_token", "/login/device/code"].contains(url.path()) else {
                 return finish("", status: 302, headers: ["Location": "https://example.org"])
             }
             var body = request.httpBody ?? Data()
@@ -238,7 +232,10 @@ private final class Script: Sendable {
                     body.append(contentsOf: buffer[..<count])
                 }
             }
-            finish(String(decoding: body, as: UTF8.self))
+            let text = String(decoding: body, as: UTF8.self)
+            if text.contains("Iv1.off") { return finish(#"{"error":"device_flow_disabled"}"#, status: 400) }
+            if text.contains("Iv1.gone") { return finish(#"{"error":"Not Found"}"#, status: 404) }
+            finish(text)
         }
     }
 }
@@ -246,10 +243,13 @@ private final class Script: Sendable {
 // GitHub as an account sees it whose token runs out. It accepts the newest one and takes each refresh token once.
 private actor Counter {
     private(set) var exchanges: [String] = []
+    // The apps that asked.
+    private(set) var clients: [String] = []
     private(set) var refused = 0
     private var isHeld = false
     private var waiting: [CheckedContinuation<Void, Never>] = []
 
+    func note(_ client: String) { clients.append(client) }
     func hold() { isHeld = true }
     func release() {
         isHeld = false
@@ -308,10 +308,12 @@ private struct Gate: Service {
 
 @Suite @MainActor struct RenewalTests {
     private func launch(_ phone: Phone, _ counter: Counter) -> Pocket {
-        let flow = DeviceFlow(client: "Iv1.app") { _, values in
-            Data(await counter.exchange(values["refresh_token"] ?? "").utf8)
-        }
-        return phone.launch(flow: flow) { login, renewal in
+        phone.launch(app: Registration(client: "Iv1.app")) { app in
+            DeviceFlow(client: app.client) { _, values in
+                await counter.note(values["client_id"] ?? "")
+                return Data(await counter.exchange(values["refresh_token"] ?? "").utf8)
+            }
+        } _: { login, renewal in
             Gate(token: login?.token ?? "", renewal: renewal, counter: counter)
         }
     }
@@ -403,10 +405,26 @@ private struct Gate: Service {
             let end = Date(timeIntervalSinceNow: 90 * 86_400)
             let grant = DeviceFlow.Grant(
                 token: "ghu_a", expires: Date(timeIntervalSinceNow: 28_800), refresh: "ghr_a", refreshExpires: end)
-            try await pocket.signIn(grant)
-            #expect(pocket.account?.kind == .app && pocket.account?.expires == end)
+            let app = Registration(client: "Iv1.app", slug: "better-git")
+            try await pocket.signIn(grant, through: app)
+            #expect(pocket.account?.kind == .app && pocket.account?.expires == end && pocket.account?.app == app)
             let saved = try #require(await Login.read(phone.keyring))
-            #expect(saved.token == "ghu_a" && saved.refresh == "ghr_a" && saved.name == "reader")
+            #expect(saved.token == "ghu_a" && saved.refresh == "ghr_a" && saved.name == "reader" && saved.app == app)
+        }
+    }
+
+    // The one that this copy was built with counts for what an earlier version signed in, which did not say.
+    @Test func onlyTheAppOfASignInRenewsIt() async throws {
+        let through = #","app":{"client":"Iv1.other","slug":"other"}}"#
+        for (more, client) in [("}", "Iv1.app"), (through, "Iv1.other")] {
+            try await exercise(String(Self.login().dropLast()) + more) { phone in
+                let counter = Counter()
+                let pocket = launch(phone, counter)
+                await InboxModel(pocket).refresh()
+                #expect(await counter.clients == [client] && !pocket.isRejected)
+                let saved = try #require(await Login.read(phone.keyring))
+                #expect(saved.token == "ghu_1" && saved.app?.client == (client == "Iv1.app" ? nil : client))
+            }
         }
     }
 }

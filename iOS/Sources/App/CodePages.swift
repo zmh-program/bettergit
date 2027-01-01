@@ -2,12 +2,28 @@ import UIKit
 
 // Hides what scrolls under a bar. The system only blurs it there, and large code can still be read.
 final class Cover: UIView {
+    private let edge = UIView()
+
+    // A line where the page goes on underneath.
+    var hasEdge: Bool {
+        get { !edge.isHidden }
+        set { if edge.isHidden == newValue { edge.isHidden = !newValue } }
+    }
+
     init() {
         super.init(frame: .zero)
         backgroundColor = Theme.surface
         isUserInteractionEnabled = false
         // Rows that come later are put on top of the others.
-        layer.zPosition = 1
+        layer.zPosition = 10
+        edge.backgroundColor = Theme.line
+        edge.isHidden = true
+        addSubview(edge)
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        edge.frame = CGRect(x: 0, y: bounds.height - 0.5, width: bounds.width, height: 0.5)
     }
 
     required init?(coder: NSCoder) { fatalError() }
@@ -15,6 +31,7 @@ final class Cover: UIView {
     // Inside of what scrolls it has to follow the edge.
     func follow(_ page: UIScrollView) {
         frame = CGRect(x: 0, y: page.contentOffset.y, width: page.bounds.width, height: page.safeAreaInsets.top)
+        hasEdge = page.contentOffset.y + page.adjustedContentInset.top > 0.5
     }
 }
 
@@ -33,12 +50,27 @@ class CodeController: UITableViewController {
 
     func lay() {}
 
+    override func tableView(
+        _ tableView: UITableView,
+        previewForHighlightingContextMenuWithConfiguration configuration: UIContextMenuConfiguration
+    ) -> UITargetedPreview? {
+        tableView.preview(for: configuration)
+    }
+
+    override func tableView(
+        _ tableView: UITableView,
+        previewForDismissingContextMenuWithConfiguration configuration: UIContextMenuConfiguration
+    ) -> UITargetedPreview? {
+        tableView.preview(for: configuration)
+    }
+
     override func viewDidLoad() {
         super.viewDidLoad()
         tableView.backgroundColor = Theme.surface
         tableView.separatorStyle = .none
         tableView.estimatedRowHeight = 0
         tableView.topEdgeEffect.isHidden = true
+        tableView.bottomEdgeEffect.isHidden = true
         tableView.addSubview(cover)
         tableView.register(InkCell.self, forCellReuseIdentifier: "ink")
         tableView.addGestureRecognizer(UIPinchGestureRecognizer(target: self, action: #selector(pinched)))
@@ -57,7 +89,7 @@ class CodeController: UITableViewController {
 
     private var width: CGFloat { view.bounds.width - view.safeAreaInsets.left - view.safeAreaInsets.right }
 
-    private func update() {
+    func update() {
         guard width > 0 else { return }
         setting = Setting(size: CodeSize.current, width: width, digits: digits)
         lay()
@@ -136,14 +168,18 @@ private final class LineController: CodeController {
     ) -> UIContextMenuConfiguration? {
         let start = rows[path.row].lowerBound
         let part = max(start - Passage.line / 2, 0)..<min(start + Passage.line / 2, text.count)
-        return UIContextMenuConfiguration(actionProvider: { [weak self] _ in
-            UIMenu(children: [
-                UIAction(title: "Select Text", image: UIImage(systemName: "selection.pin.in.out")) { _ in
-                    guard let self else { return }
-                    self.select(String(decoding: self.text[part], as: UTF16.self))
-                }
-            ])
-        })
+        return UIContextMenuConfiguration(
+            identifier: path as NSIndexPath,
+            actionProvider: { [weak self] _ in
+                UIMenu([
+                    [
+                        Act("Select Text", "selection.pin.in.out") {
+                            guard let self else { return }
+                            self.select(String(decoding: self.text[part], as: UTF16.self))
+                        }
+                    ]
+                ])
+            })
     }
 }
 
@@ -205,25 +241,27 @@ enum Passage {
 
 extension UIViewController {
     // What a line offers wherever it stands.
-    func actions(for ink: Ink, passage: @escaping () -> String) -> [UIMenuElement] {
-        var actions = [
-            UIAction(title: "Copy Line", image: UIImage(systemName: "doc.on.doc")) { _ in
-                UIPasteboard.general.string = ink.source
-            }
-        ]
+    func acts(on ink: Ink, passage: @escaping () -> String) -> [Act] {
+        var acts = [Act.copy("Copy Line", ink.source)]
         if ink.cut != nil {
-            actions.append(
-                UIAction(title: "Read Whole Line", image: UIImage(systemName: "text.alignleft")) { [weak self] _ in
-                    self?.read(ink)
-                })
+            acts.append(Act("Read Whole Line", "text.alignleft") { [weak self] in self?.read(ink) })
         }
         if ink.source.utf8.count <= Passage.line {
-            actions.append(
-                UIAction(title: "Select Text", image: UIImage(systemName: "selection.pin.in.out")) { [weak self] _ in
-                    self?.select(passage())
-                })
+            acts.append(
+                Act("Select Text", "selection.pin.in.out") { [weak self] in self?.select(passage()) })
         }
-        return actions
+        return acts
+    }
+
+    // Where else a name is used, without typing it.
+    func lookups(
+        _ word: String?, find: @escaping (String) -> Void, search: @escaping (String) -> Void
+    ) -> [Act] {
+        guard let word else { return [] }
+        return [
+            Act("Find “\(word)” Here", "text.magnifyingglass") { find(word) },
+            Act("Find in Project", "magnifyingglass") { search(word) },
+        ]
     }
 
     fileprivate var closeButton: UIBarButtonItem {

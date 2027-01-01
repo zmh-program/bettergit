@@ -21,21 +21,7 @@ final class ReviewImages {
     func image(_ url: URL, width: CGFloat) async -> UIImage? {
         if let image = cached(url) { return image }
         if let request = requests[url] { return await request.value }
-        let request = Task { [media] in
-            await media.load(url) { data, rendered -> ReviewMedia.Decoded<UIImage>? in
-                if rendered { return UIImage(data: data, scale: 3).map { .init(image: $0) } }
-                if let image = UIImage(data: data) {
-                    let scale = min(width * 3 / max(image.size.width * image.scale, 1), 1)
-                    let size = CGSize(width: image.size.width * scale, height: image.size.height * scale)
-                    return .init(image: await image.byPreparingThumbnail(ofSize: size) ?? image)
-                }
-                guard data.range(of: Data("<svg".utf8)) != nil,
-                    let png = await self.svg.render(data),
-                    let image = UIImage(data: png, scale: 3)
-                else { return nil }
-                return .init(image: image, renderedPNG: png)
-            }
-        }
+        let request = Task { await load(url, width: width) }
         requests[url] = request
         let asked = edition
         let image = await request.value
@@ -46,6 +32,39 @@ final class ReviewImages {
             images.setObject(image, forKey: url as NSURL, cost: cost)
         }
         return image
+    }
+
+    // As sharp as it is, to look at it closely. It is too large to be kept.
+    func large(_ url: URL) async -> UIImage? { await load(url, width: 1_200) }
+
+    func picture(_ data: Data, width: CGFloat) async -> UIImage? { await decode(data, false, width)?.image }
+
+    // Reads a file of a repository for an account, as only the API lets it see those of a private one.
+    var files: (@Sendable (FileModel.Place) async throws -> Data)?
+
+    private func load(_ url: URL, width: CGFloat) async -> UIImage? {
+        // A picture beside a text is named by the page it has on GitHub.
+        if url.host == "github.com", case .file(let place)? = Destination(url) {
+            if let files {
+                return if let data = try? await files(place) { await picture(data, width: width) } else { nil }
+            }
+            let raw = place.project.url.appending(path: "raw/\(place.commit ?? "HEAD")/\(place.path)")
+            return await media.load(raw) { await self.decode($0, $1, width) }
+        }
+        return await media.load(url) { await self.decode($0, $1, width) }
+    }
+
+    private func decode(_ data: Data, _ rendered: Bool, _ width: CGFloat) async -> ReviewMedia.Decoded<UIImage>? {
+        if rendered { return UIImage(data: data, scale: 3).map { .init(image: $0) } }
+        if let image = UIImage(data: data) {
+            let scale = min(width * 3 / max(image.size.width * image.scale, 1), 1)
+            let size = CGSize(width: image.size.width * scale, height: image.size.height * scale)
+            return .init(image: await image.byPreparingThumbnail(ofSize: size) ?? image)
+        }
+        guard data.range(of: Data("<svg".utf8)) != nil, let png = await svg.render(data),
+            let image = UIImage(data: png, scale: 3)
+        else { return nil }
+        return .init(image: image, renderedPNG: png)
     }
 
     #if DEBUG

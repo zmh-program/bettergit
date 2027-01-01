@@ -8,11 +8,11 @@ let secondRepo = Project("sample/other")!
 
 func example(
     _ number: Int, in project: Project = repo, rev: String = "a", state: PullState = .open, author: String = "dev",
-    updated: TimeInterval = 1_000_000, comments: Int? = nil
+    updated: TimeInterval = 1_000_000, comments: Int? = nil, avatar: URL? = nil
 ) -> Pull {
     Pull(
         id: PullID(project: project, number: number), title: "Change \(number)", body: "", author: author,
-        avatar: nil, state: state, updated: Date(timeIntervalSince1970: updated), base: "base", head: rev,
+        avatar: avatar, state: state, updated: Date(timeIntervalSince1970: updated), base: "base", head: rev,
         baseBranch: "main", headBranch: "change", additions: 1, deletions: 0, fileCount: 1, commentCount: comments)
 }
 
@@ -29,27 +29,46 @@ actor LocalService: Service {
     var updated: TimeInterval = 1_000_000
     var requests = 0
     var commentRequests = 0
+    var fileRequests = 0
     var blobRequests = 0
+    // For the pull request, its files and its comments.
+    var asked: [Int] { [requests, fileRequests, commentRequests] }
     var listRequests: [String] = []
     var inboxRequests: [[Project]] = []
     var fail = false
     var rejects = false
-    var delayed = false
     var drift = false
-    var slowComments = false
+    var fileDelay = Duration.zero
+    var commentDelay = Duration.zero
+    var headway: Headway? = Headway()
     var notes = [note("c")]
     var feed = Feed(requested: [], authored: [], projects: [], closedAuthored: [], closedProjects: [])
     var searches: [String] = []
     var name = "reader"
     var avatar: URL?
 
-    func configure(_ rev: String = "a", fail: Bool = false, delay: Bool = false, drift: Bool = false) {
+    // What is held arrives when it is let go. A time would be too short or too long on a busy Mac.
+    enum Part { case pull, comments }
+    private var held: Set<Part> = []
+    private var waiting: [CheckedContinuation<Void, Never>] = []
+
+    func hold(_ part: Part) { held.insert(part) }
+    func letGo() {
+        held = []
+        for answer in waiting { answer.resume() }
+        waiting = []
+    }
+    private func pass(_ part: Part) async {
+        if held.contains(part) { await withCheckedContinuation { waiting.append($0) } }
+    }
+
+    func configure(_ rev: String = "a", fail: Bool = false, drift: Bool = false) {
         revision = rev
         self.fail = fail
-        delayed = delay
         self.drift = drift
     }
-    func delayComments(_ isSlow: Bool = true) { slowComments = isSlow }
+    func delay(files: Duration, comments: Duration) { (fileDelay, commentDelay) = (files, comments) }
+    func answer(_ headway: Headway?) { self.headway = headway }
     func write(_ notes: [ReviewComment], updated: TimeInterval) { (self.notes, self.updated) = (notes, updated) }
     func answer(_ feed: Feed) { self.feed = feed }
     func reject(_ rejects: Bool = true) { self.rejects = rejects }
@@ -94,28 +113,37 @@ actor LocalService: Service {
         requests += 1
         try check()
         let old = example(id.number, in: id.project, rev: revision, updated: updated)
-        if delayed && id.number == 1 {
-            try? await Task.sleep(for: .milliseconds(360))
+        if id.number == 1, held.contains(.pull) {
+            // Nobody may be waiting for it any more.
+            await pass(.pull)
         } else {
             try await Task.sleep(for: .milliseconds(10))
         }
         return old
     }
     func files(_ id: PullID) async throws -> Batch<ChangedFile> {
+        fileRequests += 1
         try check()
-        let sha = revision
+        try await Task.sleep(for: fileDelay)
         if drift { revision += "x" }
+        let sha = revision
         return Batch(
             items: [
                 ChangedFile(
                     path: "App.swift", previousPath: nil, sha: sha, status: .modified, additions: 1,
                     deletions: 0, patch: "@@ -0,0 +1 @@\n+let id = \(id.number)")
-            ], warnings: [])
+            ], warnings: [], head: sha)
     }
     func comments(_ id: PullID) async throws -> Batch<ReviewComment> {
         commentRequests += 1
-        if slowComments { try await Task.sleep(for: .milliseconds(330)) }
-        return Batch(items: notes, warnings: [])
+        try await Task.sleep(for: commentDelay)
+        let head = revision
+        await pass(.comments)
+        return Batch(items: notes, warnings: [], head: head)
+    }
+    func headway(_ id: PullID) async throws -> Headway {
+        guard let headway else { throw ReaderError.message("Later") }
+        return headway
     }
     func blob(_ project: Project, sha: String) async throws -> Data {
         blobRequests += 1
@@ -126,6 +154,7 @@ actor LocalService: Service {
 
 // Tells about a pull request what each part of GitHub does. The lists of an account count everything that was said. A
 // plain list leaves out the numbers, a single request only what was said, and the search of a guest the branches as well.
+// None of its answers names the commit it was read at.
 actor Forge: Service {
     private let isGuest: Bool
     private var pulls: [Pull] = []
@@ -312,8 +341,11 @@ final class MemoryKeyring: Keyring, @unchecked Sendable {
     func setLocked(_ isLocked: Bool) { lock.withLock { self.isLocked = isLocked } }
 }
 
+// It goes on as soon as it can, so only what never happens takes all of the time.
+let patience = Duration.seconds(30)
+
 @MainActor func until(_ predicate: () -> Bool) async throws {
-    let limit = ContinuousClock.now + .seconds(3)
+    let limit = ContinuousClock.now + patience
     while !predicate() && .now < limit { try await Task.sleep(for: .milliseconds(5)) }
     try #require(predicate())
 }
@@ -337,16 +369,20 @@ final class MemoryKeyring: Keyring, @unchecked Sendable {
     }
 
     func launch(_ connect: @escaping @Sendable (Login?) -> any Service) -> Pocket {
-        launch(flow: nil) { login, _ in connect(login) }
+        launch(app: nil) { login, _ in connect(login) }
     }
 
+    // Built with an app, which GitHub can't be reached for unless there is something to answer for it.
     func launch(
-        flow: DeviceFlow?, installation: URL? = nil,
+        app: Registration?,
+        flow: @escaping @Sendable (Registration) -> DeviceFlow = { app in
+            DeviceFlow(client: app.client) { _, _ in throw ReaderError.offline }
+        },
         _ connect: @escaping @Sendable (Login?, GitHub.Renewal?) -> any Service
     ) -> Pocket {
         let pocket = Pocket(
-            keyring: keyring, disk: DiskStore(root: root), defaults: defaults, watchesNetwork: false, flow: flow,
-            installation: installation, connect: connect)
+            keyring: keyring, disk: DiskStore(root: root), defaults: defaults, watchesNetwork: false, app: app,
+            flow: flow, connect: connect)
         pocket.start()
         return pocket
     }
@@ -371,5 +407,13 @@ extension ReviewModel {
     func settle() async throws {
         start()
         try await until { !isLoading }
+    }
+}
+
+extension ProjectModel {
+    // As when both parts of it are in sight.
+    func refreshAll() async {
+        start(.past)
+        await refresh()
     }
 }
