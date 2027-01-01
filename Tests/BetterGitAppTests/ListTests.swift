@@ -34,10 +34,10 @@ import Testing
                     windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1)))
     }
 
-    func mouse(_ type: NSEvent.EventType, at y: CGFloat) throws -> NSEvent {
+    func mouse(_ type: NSEvent.EventType, at y: CGFloat, x: CGFloat = 40) throws -> NSEvent {
         try #require(
             NSEvent.mouseEvent(
-                with: type, location: list.convert(NSPoint(x: 40, y: y), to: nil), modifierFlags: [], timestamp: 0,
+                with: type, location: list.convert(NSPoint(x: x, y: y), to: nil), modifierFlags: [], timestamp: 0,
                 windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1))
     }
 
@@ -49,6 +49,11 @@ import Testing
             list.mouseDragged(with: try mouse(.leftMouseDragged, at: start + (y - start) * CGFloat(step) / 4))
         }
         if release { list.mouseUp(with: try mouse(.leftMouseUp, at: y)) }
+    }
+
+    // Lets the rows come to rest, as they have by the time a hand reaches for the next one.
+    func rest() {
+        for _ in 0..<480 where list.isAnimating { list.advance(by: 1.0 / 120) }
     }
 
     // One step of the pointer, then one frame of a 120 Hz display.
@@ -266,17 +271,23 @@ private func rows(_ range: Range<Int>) -> [Row] { range.map { Row(id: String($0)
 
     func order() -> String { stage.list.rows.filter(\.isMovable).map(\.id).joined() }
 
-    try stage.drag(1, to: top(2) + 20)
+    // A row is pressed where it is seen, so each drag starts once the rows of the one before have come to rest.
+    func drag(_ row: Int, to y: CGFloat) throws {
+        try stage.drag(row, to: y)
+        stage.rest()
+    }
+
+    try drag(1, to: top(2) + 20)
     #expect(moves == ["0 before 3"] && order() == "1203")
-    try stage.drag(1, to: top(3) + 100)
+    try drag(1, to: top(3) + 100)
     #expect(moves.last == "1 before the end" && order() == "2031")
-    try stage.drag(4, to: 2)
+    try drag(4, to: 2)
     #expect(moves.last == "1 before 2" && order() == "1203")
     #expect(moves.count == 3)
 
-    try stage.drag(2, to: top(1) + 20)
-    try stage.drag(2, to: top(1) + 3)
-    try stage.drag(2, to: top(1) + 14 + 3)
+    try drag(2, to: top(1) + 20)
+    try drag(2, to: top(1) + 3)
+    try drag(2, to: top(1) + 14 + 3)
     #expect(moves.count == 3 && order() == "1203")
     #expect(stage.chosen.isEmpty)
     #expect(stage.list.rows.first?.isCaption == true && stage.list.rows.last?.id == "last")
@@ -403,10 +414,15 @@ private func rows(_ range: Range<Int>) -> [Row] { range.map { Row(id: String($0)
     var furthest: CGFloat = 0
     var last = others.map { stage.list.top(of: $0) }
     stage.list.mouseDown(with: try stage.mouse(.leftMouseDown, at: 14))
+    var before = stage.list.top(of: "0")
     for step in 1...90 {
         let y = 14 + CGFloat(step)
         try stage.slide(to: y)
-        #expect(abs(stage.list.top(of: "0") - max(0, y - 19)) < 0.01)
+        // The row never jumps, and once it has made up for the first few points it is held where it was pressed.
+        let top = stage.list.top(of: "0")
+        #expect(top >= before && top - before < 2.5 && top <= y - 14 + 0.01)
+        if step > 40 { #expect(abs(top - (y - 14)) < 0.01) }
+        before = top
         let now = others.map { stage.list.top(of: $0) }
         furthest = max(furthest, zip(now, last).map { abs($0 - $1) }.max() ?? 0)
         last = now
@@ -629,4 +645,92 @@ private func rows(_ range: Range<Int>) -> [Row] { range.map { Row(id: String($0)
     #expect(stage.scroll.contentView.bounds.minY < moved - 100)
     stage.list.mouseUp(with: try stage.mouse(.leftMouseUp, at: 60))
     #expect(!stage.list.advanceDragScroll(by: 1 / 60))
+}
+
+@Test @MainActor func rowComesToTheHandWhenTheFirstSampleIsFarAway() throws {
+    let stage = Stage(movable(8))
+    var moves: [String] = []
+    stage.list.onMove = { id, before in moves.append("\(id) before \(before ?? "the end")") }
+    stage.list.mouseDown(with: try stage.mouse(.leftMouseDown, at: 14))
+    stage.list.mouseDragged(with: try stage.mouse(.leftMouseDragged, at: 110))
+    #expect(stage.list.isDragging && stage.list.top(of: "0") == 0)
+    var (last, furthest): (CGFloat, CGFloat) = (0, 0)
+    var isCovering = true
+    for _ in 0..<60 {
+        stage.list.advance(by: 1.0 / 120)
+        furthest = max(furthest, stage.list.top(of: "0") - last)
+        last = stage.list.top(of: "0")
+        // The card covers the rows it passes before it has had the time to rise.
+        isCovering = isCovering && (last < 12 || stage.list.lift == 1)
+    }
+    #expect(last == 96)
+    #expect(furthest > 0.5 && furthest < 12)
+    #expect(isCovering)
+    stage.list.mouseUp(with: try stage.mouse(.leftMouseUp, at: 110))
+    #expect(moves == ["0 before 4"])
+    #expect(stage.settle(watching: ["0"]) < 5 && stage.list.top(of: "0") == 84)
+}
+
+@Test @MainActor func listThatMovesUnderARestingPointerIsNoDrag() throws {
+    let stage = Stage(movable(30))
+    stage.list.onMove = { _, _ in Issue.record("Unexpected move") }
+    let down = try stage.mouse(.leftMouseDown, at: 14)
+    stage.list.mouseDown(with: down)
+    // A small move of the list leaves the row under the pointer, which can still take it or choose it.
+    stage.scroll.contentView.scroll(to: NSPoint(x: 0, y: 6))
+    #expect(stage.list.pressed == "0")
+    stage.scroll.contentView.scroll(to: NSPoint(x: 0, y: 96))
+    #expect(stage.list.pressed == nil)
+    let aside = NSPoint(x: down.locationInWindow.x + 1, y: down.locationInWindow.y)
+    for type in [NSEvent.EventType.leftMouseDragged, .leftMouseUp] {
+        let event = try #require(
+            NSEvent.mouseEvent(
+                with: type, location: aside, modifierFlags: [], timestamp: 0, windowNumber: stage.window.windowNumber,
+                context: nil, eventNumber: 0, clickCount: 1, pressure: 1))
+        if type == .leftMouseUp { stage.list.mouseUp(with: event) } else { stage.list.mouseDragged(with: event) }
+        #expect(!stage.list.isDragging)
+    }
+    #expect(stage.chosen.isEmpty)
+}
+
+@Test @MainActor func rowOnItsWayIsPressedWhereItIsSeen() throws {
+    let stage = Stage(movable(8))
+    stage.list.onMove = { _, _ in Issue.record("Unexpected move") }
+    var target = ""
+    stage.list.makeMenu = { id in
+        target = id
+        return NSMenu()
+    }
+    stage.list.mouseDown(with: try stage.mouse(.leftMouseDown, at: 14))
+    for step in 1...50 { try stage.slide(to: 14 + CGFloat(step) * 2) }
+    stage.list.cancelOperation(nil)
+    stage.list.mouseUp(with: try stage.mouse(.leftMouseUp, at: 114))
+    for _ in 0..<4 { stage.list.advance(by: 1.0 / 120) }
+    let seen = stage.list.top(of: "0")
+    #expect(seen > 60)
+    _ = stage.list.menu(for: try stage.mouse(.rightMouseDown, at: seen + 14))
+    #expect(target == "0")
+    // The pressed row stops under the pointer, however long the press takes, and goes home once it is chosen.
+    stage.list.mouseDown(with: try stage.mouse(.leftMouseDown, at: seen + 14))
+    for _ in 0..<24 { stage.list.advance(by: 1.0 / 120) }
+    #expect(stage.list.top(of: "0") == seen && stage.list.pressed == "0")
+    stage.list.mouseUp(with: try stage.mouse(.leftMouseUp, at: seen + 14))
+    #expect(stage.chosen == ["0"])
+    #expect(stage.settle(watching: ["0"]) < 8)
+    #expect(stage.list.top(of: "0") == 0 && stage.list.lift == 0 && !stage.list.isAnimating)
+}
+
+@Test @MainActor func rowInTheAirKeepsItsCardUntilItIsNearlyHome() throws {
+    let stage = Stage(movable(8))
+    stage.list.onMove = { _, _ in Issue.record("Unexpected move") }
+    stage.list.mouseDown(with: try stage.mouse(.leftMouseDown, at: 14))
+    for step in 1...60 { try stage.slide(to: 14 + CGFloat(step) * 2) }
+    stage.list.cancelOperation(nil)
+    var lifts: [(away: CGFloat, lift: CGFloat)] = []
+    for _ in 0..<240 {
+        stage.list.advance(by: 1.0 / 120)
+        lifts.append((stage.list.top(of: "0"), stage.list.lift))
+    }
+    #expect(lifts.filter { $0.away > 12 }.allSatisfy { $0.lift > 0.9 })
+    #expect(lifts.last?.lift == 0 && !stage.list.isAnimating)
 }

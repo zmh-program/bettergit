@@ -67,10 +67,11 @@ struct Shell: View {
     // The code gets its final width at once, so it wraps once instead of on every frame of a sliding pane.
     private func panes(in width: Double) -> some View {
         let panes = browser.panes
-        let list = min(listWidth, max(304, width - Browser.Room.code))
-        let spare = width - (panes.list ? list : 0) - Browser.Room.code
+        let space = Browser.Space(width: width, sidebar: sidebarWidth, list: listWidth, files: filesWidth)
+        let list = space.lists
+        let spare = space.spare(for: panes)
         let files = panes.files ? filesWidth : 0
-        let room = Browser.Room(sidebar: spare >= sidebarWidth + files, files: spare >= filesWidth)
+        let room = space.room(for: panes)
         let showsSidebar = panes.list && panes.sidebar && room.sidebar
         let showsFiles = panes.files && room.files && browser.hasFiles
         let sidebar = showsSidebar ? sidebarWidth : 0
@@ -125,6 +126,7 @@ struct Shell: View {
         .overlay(alignment: .trailing) {
             if browser.drawer == .files, browser.hasFiles { Outline().frame(width: filesWidth).drawer(.trailing) }
         }
+        .onChange(of: space, initial: true) { browser.space = space }
         .onChange(of: room, initial: true) { browser.room = room }
     }
 

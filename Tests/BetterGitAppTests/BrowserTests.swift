@@ -141,8 +141,12 @@ private func subject(_ pr: PullRequest, in repo: Repository = one) -> Subject {
         #expect(!browser.isShowing(.sidebar) && !browser.isShowing(.files))
         browser.toggleSidebar()
         #expect(browser.drawer == .sidebar && browser.panes.sidebar)
+        // Nothing is read yet, so there are no files to outline.
         browser.toggleFiles()
-        #expect(browser.drawer == .files && browser.panes.files)
+        #expect(browser.drawer == .sidebar && !browser.isShowing(.files))
+        browser.open(subject(.fixture(1)))
+        browser.toggleFiles()
+        #expect(browser.drawer == .files && browser.panes.files && browser.isShowing(.files))
         browser.go(.project(one))
         #expect(browser.drawer == nil)
 
@@ -193,4 +197,56 @@ private func subject(_ pr: PullRequest, in repo: Repository = one) -> Subject {
     task.cancel()
     await task.value
     #expect(started <= 3)
+}
+
+@Test @MainActor func sidebarComesAtOnceFromFocusWhereTheListsLeaveNoRoom() async throws {
+    try await withStore { store in
+        let browser = browser(Fixture(), store)
+        browser.open(subject(.fixture(1)))
+        browser.space = Browser.Space(width: 900)
+        browser.toggleFocus()
+        browser.room = try #require(browser.space?.room(for: browser.panes))
+        #expect(browser.room == Browser.Room(sidebar: false, files: true))
+        browser.toggleSidebar()
+        #expect(browser.panes.list && browser.isShowing(.sidebar))
+        // The lists are back, which leaves still less room. The drawer stays.
+        browser.room = try #require(browser.space?.room(for: browser.panes))
+        #expect(browser.room == Browser.Room(sidebar: false, files: false) && browser.drawer == .sidebar)
+        browser.toggleSidebar()
+        #expect(!browser.isShowing(.sidebar))
+
+        // Without the outline a sidebar fits beside the code alone, and no longer once the lists are back.
+        browser.panes.files = false
+        browser.toggleFocus()
+        browser.room = try #require(browser.space?.room(for: browser.panes))
+        #expect(browser.room.sidebar)
+        browser.toggleSidebar()
+        browser.room = try #require(browser.space?.room(for: browser.panes))
+        #expect(browser.drawer == .sidebar && !browser.room.sidebar)
+
+        // In a window that has grown, the pane takes the place of its drawer.
+        browser.panes.sidebar = false
+        browser.space = Browser.Space(width: 1400)
+        browser.room = try #require(browser.space?.room(for: browser.panes))
+        #expect(browser.drawer == nil && browser.panes.sidebar && browser.isShowing(.sidebar))
+    }
+}
+
+@Test @MainActor func loneFileHasNoOutlineToOpen() async throws {
+    try await withStore { store in
+        let browser = browser(Fixture(), store)
+        browser.room = Browser.Room(sidebar: false, files: false)
+        browser.open(subject(.fixture(1)))
+        browser.toggleFiles()
+        #expect(browser.drawer == .files)
+        // The drawer has nothing left to show, and would only take the next click.
+        browser.open(Subject(repo: one, kind: .file("readme.swift", ref: "HEAD")))
+        #expect(browser.drawer == nil && !browser.hasFiles)
+        browser.toggleFiles()
+        #expect(browser.drawer == nil && !browser.isShowing(.files))
+        browser.room = Browser.Room()
+        let panes = browser.panes
+        browser.toggleFiles()
+        #expect(browser.panes == panes && !browser.isShowing(.files))
+    }
 }

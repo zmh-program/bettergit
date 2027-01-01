@@ -9,6 +9,8 @@ struct CodeView: NSViewRepresentable {
     let quiet: Set<BetterGitCore.Category>
     let notes: [String: Insight.Note]
     let width: CGFloat
+    // Whether the code is what is read, and not what stands in front of it.
+    var isShown = true
 
     // It takes the room it is given. Left to the system, that answer is worked out from the constraints of
     // everything inside, again whenever something around it changes.
@@ -53,6 +55,7 @@ struct CodeView: NSViewRepresentable {
         view.fit(width)
         view.canvas.apply(style, sieve: sieve, quiet: quiet, notes: notes)
         view.canvas.present(book)
+        view.canvas.isReading = isShown
         Explanation.keep(for: book)
     }
 }

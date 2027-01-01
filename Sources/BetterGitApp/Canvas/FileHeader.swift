@@ -100,11 +100,7 @@ final class FileHeader: NSView {
     ) {
         if represented !== block {
             represented = block
-            isTrackingPress = false
-            if isPressed {
-                isPressed = false
-                needsDisplay = true
-            }
+            cancelPress()
         }
         self.perform = perform
         let content = Content(
@@ -307,10 +303,30 @@ final class FileHeader: NSView {
     @objc private func turn() { perform?(.turn) }
 
     override func mouseDown(with event: NSEvent) {
+        // A press on a header that code is passing under stops the code, and does no more than that.
+        if (superview as? Canvas)?.catchGlide() == true { return }
         guard content.kind != nil else { return }
         isTrackingPress = true
         isPressed = true
         needsDisplay = true
+        if let window {
+            NotificationCenter.default.addObserver(
+                self, selector: #selector(cancelPress), name: NSWindow.didResignKeyNotification, object: window)
+        }
+    }
+
+    // A press that the window loses, or that its file is taken away from, folds nothing when it is let go.
+    @objc private func cancelPress() {
+        NotificationCenter.default.removeObserver(self, name: NSWindow.didResignKeyNotification, object: nil)
+        isTrackingPress = false
+        guard isPressed else { return }
+        isPressed = false
+        needsDisplay = true
+    }
+
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        cancelPress()
+        super.viewWillMove(toWindow: newWindow)
     }
 
     override func mouseDragged(with event: NSEvent) {
@@ -323,9 +339,7 @@ final class FileHeader: NSView {
 
     override func mouseUp(with event: NSEvent) {
         guard isTrackingPress else { return }
-        isTrackingPress = false
-        isPressed = false
-        needsDisplay = true
+        cancelPress()
         if !isHiddenOrHasHiddenAncestor, bounds.contains(convert(event.locationInWindow, from: nil)) {
             perform?(.toggle)
         }

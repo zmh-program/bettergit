@@ -56,6 +56,9 @@ final class Canvas: NSView {
     var viewed: Viewed?
     private var glide: Spring?
     private var glided: CGFloat = 0
+    // How little of a glide is left when it counts as having arrived.
+    private static let arrival: CGFloat = 8
+    var pressMonitor: Any?
     // The place a glide ends at, which stays the same one while the code around it grows.
     private var goal = Position()
     private lazy var ticker = Ticker(self) { [weak self] in self?.glide(by: $0) ?? false }
@@ -111,8 +114,28 @@ final class Canvas: NSView {
 
     override var isFlipped: Bool { true }
     override var isOpaque: Bool { true }
-    override var acceptsFirstResponder: Bool { true }
+    override var acceptsFirstResponder: Bool { isReading }
     var visible: NSRect { enclosingScrollView?.documentVisibleRect ?? bounds }
+
+    // Whether the code is what is read. Behind the conversation it is out of reach: it holds nothing, takes no
+    // clicks and hears no keys, and it keeps its place for when it is read again.
+    var isReading = true {
+        didSet {
+            guard isReading != oldValue else { return }
+            if !isReading {
+                endSelectionDrag()
+                catchGlide()
+                if let held = window?.firstResponder as? NSView, held.isDescendant(of: self) {
+                    window?.makeFirstResponder(nil)
+                }
+            }
+            enclosingScrollView?.isHidden = !isReading
+            // The keys return to the code unless something else has taken them since.
+            if isReading, let window, window.firstResponder === window || window.firstResponder is KeyScrolling.Probe {
+                window.makeFirstResponder(self)
+            }
+        }
+    }
 
     func present(_ book: Book?) {
         guard book !== self.book else { return }
@@ -200,7 +223,8 @@ final class Canvas: NSView {
             // Rules change which lines are in sight, not how they are set.
             if !metrics.isAlike(old) { (fragments, mixed) = ([:], nil) }
             if isReruled { for block in blocks { block.settleFolds() } }
-            hoveredDigest = nil
+            if style.isSplit != old.style.isSplit { carrySelection() }
+            hover(nil)
             hoveredFact = nil
             unveiling = nil
             blocks.forEach(self.style)
@@ -512,6 +536,32 @@ final class Canvas: NSView {
     }
 
     var isGliding: Bool { glide != nil }
+
+    // A press stops the code where it is. Returns whether the code was still well on its way. Then the press is the
+    // catch and nothing else, as what passed under the pointer was not aimed at.
+    @discardableResult func catchGlide() -> Bool {
+        guard let spring = glide else { return false }
+        scroll(toY: visible.minY)
+        return abs(spring.target - spring.value) > Self.arrival
+    }
+
+    // A press on anything that stands in the code catches it as well: the buttons of a header, a comment, a note.
+    // The canvas and its headers see their presses themselves.
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        pressMonitor.map(NSEvent.removeMonitor)
+        pressMonitor = nil
+        guard window != nil else { return }
+        pressMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]) {
+            [weak self] event in
+            guard let self, isGliding, let window, event.window === window, let content = window.contentView,
+                let target = content.hitTest(
+                    content.superview?.convert(event.locationInWindow, from: nil) ?? event.locationInWindow),
+                target !== self, !(target is FileHeader), target.isDescendant(of: self), catchGlide()
+            else { return event }
+            return nil
+        }
+    }
     // Where the code is headed, which is where it is unless it is on its way.
     var destination: CGFloat { glide?.target ?? visible.minY }
 

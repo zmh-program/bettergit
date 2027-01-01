@@ -56,6 +56,7 @@ struct Conversation: View {
             .padding(.vertical, 20)
             .frame(maxWidth: .infinity)
             .background { FloatingScroller() }
+            .background { KeyScrolling() }
         }
         .background(Color.surface, ignoresSafeAreaEdges: [])
     }

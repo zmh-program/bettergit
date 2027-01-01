@@ -34,7 +34,7 @@ struct ReaderCommands: Commands {
             Button(browser?.panes.list == true ? "Focus on Code" : "Show Lists") { browser?.toggleFocus() }
                 .keyboardShortcut("\\")
             Button(browser?.isShowing(.files) == true ? "Hide Outline" : "Show Outline") { browser?.toggleFiles() }
-                .keyboardShortcut("0", modifiers: [.option, .command])
+                .keyboardShortcut("0", modifiers: [.option, .command]).disabled(browser?.hasFiles != true)
             Divider()
             Toggle("Side by Side", isOn: Bindable(preferences).isSplit)
             Toggle("Rendered Documents", isOn: Bindable(preferences).rendersDocuments)
