@@ -71,6 +71,133 @@ struct Pressable: ButtonStyle {
     }
 }
 
+// A plate in a list row to press and to hold, with a menu of its own. A list gives the first menu in a row to the whole
+// row, whichever part was held, so this one comes from UIKit, which lifts what was held and nothing else.
+struct Holdable<Label: View>: UIViewRepresentable {
+    let name: String
+    // Above and below the plate, where a finger still reaches it.
+    var room: CGFloat = 0
+    // What stands side by side below the rest of the menu.
+    var row: [Act] = []
+    let acts: () -> [[Act]]
+    // A finger has come down on it.
+    var onTouch: () -> Void = {}
+    let action: () -> Void
+    @ViewBuilder let label: Label
+
+    func makeUIView(context: Context) -> Hold { Hold() }
+
+    // The label is drawn by a page of its own, which hears of what is around it a moment late and has no say in how
+    // much room this gets. So it is handed what is around it here, and measured right away.
+    func updateUIView(_ hold: Hold, context: Context) {
+        hold.host.rootView = AnyView(label.environment(\.self, context.environment))
+        (hold.room, hold.acts, hold.row, hold.onTouch, hold.action) = (room, acts, row, onTouch, action)
+        hold.accessibilityLabel = name
+        let most = CGSize(width: CGFloat.greatestFiniteMagnitude, height: .greatestFiniteMagnitude)
+        let fit = hold.host.sizeThatFits(in: most)
+        guard fit != hold.fit else { return }
+        hold.fit = fit
+        hold.invalidateIntrinsicContentSize()
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, uiView hold: Hold, context: Context) -> CGSize? { hold.fit }
+
+    // SwiftUI takes a view of UIKit away at once, whatever goes on around it. What it showed fades where it stood,
+    // as what SwiftUI draws does.
+    static func dismantleUIView(_ hold: Hold, coordinator: ()) {
+        guard hold.window != nil, let place = hold.superview, let ground = place.superview else { return }
+        let host = hold.host
+        host.view.autoresizingMask = []
+        host.view.frame = hold.convert(hold.bounds, to: ground)
+        ground.insertSubview(host.view, belowSubview: place)
+        UIView.animate(withDuration: 0.25, delay: 0, options: .curveEaseOut) {
+            host.view.alpha = 0
+        } completion: { _ in
+            host.view.removeFromSuperview()
+        }
+    }
+
+    final class Hold: UIButton {
+        let host = UIHostingController(rootView: AnyView(EmptyView()))
+        var room: CGFloat = 0
+        var fit = CGSize.zero
+        var acts: () -> [[Act]] = { [] }
+        var row: [Act] = []
+        var onTouch: () -> Void = {}
+        var action: () -> Void = {}
+
+        init() {
+            super.init(frame: .zero)
+            host.safeAreaRegions = []
+            host.view.backgroundColor = .clear
+            host.view.isUserInteractionEnabled = false
+            host.view.frame = bounds
+            host.view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+            addSubview(host.view)
+            addAction(UIAction { [unowned self] _ in onTouch() }, for: .touchDown)
+            addAction(UIAction { [unowned self] _ in action() }, for: .primaryActionTriggered)
+            // Not the menu of a button, which opens on top of it and hides what it is about.
+            addInteraction(UIContextMenuInteraction(delegate: self))
+        }
+
+        required init?(coder: NSCoder) { fatalError() }
+
+        override var intrinsicContentSize: CGSize { fit }
+
+        // It is there at once and takes its time to come back, like what is pressed in SwiftUI.
+        override var isHighlighted: Bool {
+            didSet {
+                guard isHighlighted != oldValue else { return }
+                guard !isHighlighted else {
+                    alpha = 0.5
+                    return
+                }
+                UIView.animate(withDuration: 0.25, delay: 0, options: [.curveEaseOut, .allowUserInteraction]) {
+                    self.alpha = 1
+                }
+            }
+        }
+
+        // The menu is out of reach for who does not hold, so it is read out as what can be done here.
+        override var accessibilityCustomActions: [UIAccessibilityCustomAction]? {
+            get {
+                (acts().flatMap(\.self) + row).map { act in
+                    UIAccessibilityCustomAction(name: act.spoken ?? act.title) { _ in
+                        MainActor.assumeIsolated { act.run() }
+                        return true
+                    }
+                }
+            }
+            set {}
+        }
+
+        private var lifted: UITargetedPreview? {
+            guard window != nil else { return nil }
+            let plate = bounds.insetBy(dx: 0, dy: room)
+            let look = UIPreviewParameters()
+            look.visiblePath = UIBezierPath(roundedRect: plate, cornerRadius: plate.height / 2)
+            look.backgroundColor = .systemBackground
+            return UITargetedPreview(view: self, parameters: look)
+        }
+
+        override func contextMenuInteraction(
+            _ interaction: UIContextMenuInteraction, configurationForMenuAtLocation location: CGPoint
+        ) -> UIContextMenuConfiguration? {
+            UIContextMenuConfiguration(actionProvider: { [unowned self] _ in UIMenu(acts(), row: row) })
+        }
+
+        override func contextMenuInteraction(
+            _ interaction: UIContextMenuInteraction,
+            previewForHighlightingMenuWithConfiguration configuration: UIContextMenuConfiguration
+        ) -> UITargetedPreview? { lifted }
+
+        override func contextMenuInteraction(
+            _ interaction: UIContextMenuInteraction,
+            previewForDismissingMenuWithConfiguration configuration: UIContextMenuConfiguration
+        ) -> UITargetedPreview? { lifted }
+    }
+}
+
 // Whoever is named somewhere is one tap away.
 struct PersonLink<Label: View>: View {
     let login: String
@@ -379,8 +506,13 @@ struct Segments<Item: Hashable>: View {
     let items: [Item]
     @Binding var selection: Item
     let title: (Item) -> String
-    @State private var width: CGFloat = 1
+    @State private var size = CGSize(width: 1, height: 44)
+    // Where a finger set out, and what was open then if it went sideways.
+    @State private var slide: (start: CGPoint, origin: Item?)?
     @Namespace private var space
+
+    // How far above and below the row a finger may stray.
+    private static var reach: CGFloat { 32 }
 
     var body: some View {
         HStack(spacing: 0) {
@@ -406,17 +538,26 @@ struct Segments<Item: Hashable>: View {
         .animation(.snappy(duration: 0.26), value: selection)
         .padding(4)
         .frame(minWidth: 220, idealWidth: 252, maxWidth: 264, minHeight: 44, maxHeight: 44)
-        .onGeometryChange(for: CGFloat.self, of: \.size.width) { width = $0 }
+        .onGeometryChange(for: CGSize.self, of: \.size) { size = $0 }
         .glassEffect(.regular, in: .capsule)
-        // A finger can also slide from one to the next.
-        .simultaneousGesture(
-            DragGesture(minimumDistance: 6).onChanged { drag in
-                let index = Int(drag.location.x / max(width, 1) * CGFloat(items.count))
-                if let item = items[safe: min(max(index, 0), items.count - 1)], item != selection { selection = item }
-            }
-        )
+        .simultaneousGesture(DragGesture(minimumDistance: 10).onChanged(follow).onEnded { _ in slide = nil })
         .dynamicTypeSize(.large)
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Show")
+    }
+
+    // A finger can also slide from one to the next. It has to set out sideways, as one that only crosses the row on
+    // its way down the page means something else. Away from the row it lets go, and what was open stays open.
+    private func follow(_ drag: DragGesture.Value) {
+        // One that was taken away never said that it ended.
+        if slide?.start != drag.startLocation {
+            let way = drag.translation
+            slide = (drag.startLocation, abs(way.width) > abs(way.height) ? selection : nil)
+        }
+        guard let origin = slide?.origin else { return }
+        let isNear = (-Self.reach...size.height + Self.reach).contains(drag.location.y)
+        let index = Int(drag.location.x / max(size.width, 1) * CGFloat(items.count))
+        let item = isNear ? items[safe: min(max(index, 0), items.count - 1)] ?? origin : origin
+        if item != selection { selection = item }
     }
 }

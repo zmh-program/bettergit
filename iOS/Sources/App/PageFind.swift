@@ -68,6 +68,15 @@ final class PageFind: NSObject, UIFindInteractionDelegate {
 
     func end() { interaction.dismissFindNavigator() }
 
+    // The page is about to leave. A finger that only began to pull it away may still let go, and then everything that
+    // was found is where it was.
+    func end(along transition: (any UIViewControllerTransitionCoordinator)?) {
+        guard let transition, transition.isInteractive else { return end() }
+        transition.notifyWhenInteractionChanges { [weak self] context in
+            if !context.isCancelled { self?.end() }
+        }
+    }
+
     func findInteraction(_ interaction: UIFindInteraction, sessionFor view: UIView) -> UIFindSession? {
         let session = Session()
         (session.page, session.interaction) = (page, interaction)

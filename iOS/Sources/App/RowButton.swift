@@ -31,7 +31,9 @@ struct RowButton<Label: View>: View {
                 .contentShape(.rect)
         }
         .buttonStyle(RowStyle(isLit: isOpen || wasTapped, isSelected: isSelected, overhang: overhang))
-        .contentShape(.contextMenuPreview, .rect(cornerRadius: 24, style: .continuous))
+        // What a menu lifts is what lights up. The line below the row stays out of it, or it is gone until long after
+        // the menu has closed.
+        .contentShape(.contextMenuPreview, RowShape())
         .listRowInsets(EdgeInsets())
         .accessibilityAddTraits(isSelected ? .isSelected : [])
     }

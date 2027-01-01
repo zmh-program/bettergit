@@ -33,8 +33,10 @@ struct ProjectsScreen: View {
                 }
             }
             .environment(\.editMode, $mode)
-            // The button that ends it goes along with the last pins.
+            // The button that ends it goes along with the last pins, and with the bar when something is looked for.
+            // What is found is there to be opened.
             .onChange(of: pocket.pinned.count > 1) { _, isLong in if !isLong { withAnimation { mode = .inactive } } }
+            .onChange(of: isSearching) { if isSearching { withAnimation { mode = .inactive } } }
             .task { library.loadAll() }
             .onChange(of: pocket.reconnections) { library.loadAll() }
             .onAppear {
@@ -49,33 +51,32 @@ struct ProjectsScreen: View {
         let known = Set(pocket.pinned + recent)
         let own = library.repositories.filter { !known.contains($0.project) }
         return List {
-            if !pocket.pinned.isEmpty {
-                Section {
-                    ForEach(pocket.pinned) { project in
-                        ProjectLink(project: project, isUnread: unread.contains(project))
-                    }
-                    .onMove { pocket.movePinned(from: $0, to: $1) }
-                    .deleteDisabled(true)
-                } header: {
-                    SectionTitle(title: "Pinned").pinned()
+            Section {
+                ForEach(pocket.pinned) { project in
+                    ProjectLink(project: project, isUnread: unread.contains(project))
                 }
+                .onMove { pocket.movePinned(from: $0, to: $1) }
+                .deleteDisabled(true)
+                Stay(isAlone: pocket.pinned.isEmpty)
+            } header: {
+                if !pocket.pinned.isEmpty { SectionTitle(title: "Pinned").pinned() }
             }
-            if !recent.isEmpty {
-                Section {
-                    ForEach(recent) { project in
-                        ProjectLink(project: project, isUnread: unread.contains(project)) {
-                            withAnimation { pocket.forget(project) }
-                        }
+            Section {
+                ForEach(recent) { project in
+                    ProjectLink(project: project, isUnread: unread.contains(project)) {
+                        withAnimation { pocket.forget(project) }
                     }
-                    .deleteDisabled(true)
-                } header: {
-                    SectionTitle(title: "Recent").pinned()
                 }
+                .deleteDisabled(true)
+                Stay(isAlone: recent.isEmpty)
+            } header: {
+                if !recent.isEmpty { SectionTitle(title: "Recent").pinned() }
             }
             if pocket.account != nil { ownSection(own, unread) }
             if pocket.account == nil { if known.isEmpty { vacancy } else { Hint() } }
         }
         .listStyle(.plain)
+        .environment(\.defaultMinListRowHeight, 0)
         .hidesUnderBar()
         .measuresPage()
         .refreshable { await library.refresh() }
@@ -88,14 +89,15 @@ struct ProjectsScreen: View {
             } else if let error = library.error, !pocket.isRejected {
                 Notice(text: error, action: ("Try Again", { library.loadAll() })).listRowSeparator(.hidden)
             }
-        } else if !own.isEmpty {
+        } else {
             Section {
                 ForEach(own) { ProjectLink(project: $0.project, isUnread: unread.contains($0.project)) }
-                if !library.isComplete, library.isLoading {
+                if !own.isEmpty, !library.isComplete, library.isLoading {
                     Patience { ProgressView() }.frame(maxWidth: .infinity).listRowSeparator(.hidden)
                 }
+                Stay(isAlone: own.isEmpty)
             } header: {
-                SectionTitle(title: "Your Repositories").pinned()
+                if !own.isEmpty { SectionTitle(title: "Your Repositories").pinned() }
             }
         }
         if library.isComplete, let page = pocket.choicePage { ChoiceRow(page: page) }
@@ -109,6 +111,20 @@ struct ProjectsScreen: View {
             Button("Find a Repository") { isSearching = true }.prominent()
             Button("Sign In") { stage.sheet = .signIn }
         }
+    }
+}
+
+// Keeps a part of the list in place while nothing is in it, at no height and without its title. A row that is the last
+// to leave a part or the first to come to it travels then. Were the part taken away or put in, the list would show the
+// row twice instead, one that goes and one that comes.
+private struct Stay: View {
+    let isAlone: Bool
+
+    var body: some View {
+        // The line above it is the one below the last row, which stays.
+        Color.clear.frame(height: 0).listRowInsets(EdgeInsets())
+            .listRowSeparator(.hidden, edges: isAlone ? .all : .bottom)
+            .accessibilityHidden(true)
     }
 }
 
@@ -154,6 +170,8 @@ struct ProjectRow: View {
             Spacer(minLength: 8)
             if isUnread { Circle().fill(.tint).frame(width: 8, height: 8) }
         }
+        // What is unread is only known a moment after a project is pinned or let go.
+        .animation(.default, value: isUnread)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(
             [project.name, "by \(project.owner)", isPrivate ? "private" : nil, isUnread ? "has unread" : nil]
@@ -167,22 +185,27 @@ struct ProjectLink: View {
     // Takes it out of the list, where that is possible.
     var onRemove: (() -> Void)?
     @Environment(\.editMode) private var mode
+    // A pin takes the row to another part of the list.
+    @State private var lift = Lift()
 
     var body: some View {
         HStack(spacing: 0) {
             RowLink(route: .project(project), overhang: 48) { ProjectRow(project: project, isUnread: isUnread) }
                 // The row is dragged then, and a slip would leave the page.
                 .disabled(mode?.wrappedValue.isEditing == true)
-            PinToggle(project: project).padding(.trailing, 4)
+            PinToggle(project: project, lift: lift).padding(.trailing, 4)
         }
+        .lifted(by: lift)
+        // The whole row, or the menu takes the part that opens the project for all of it and shifts it to the middle.
+        .contentShape(.contextMenuPreview, RowShape())
         .listRowInsets(EdgeInsets())
         .line(from: 60)
         .swipeActions(edge: .trailing) {
             if let onRemove { Button("Remove", systemImage: "trash", role: .destructive, action: onRemove) }
-            PinButton(project: project).tint(.orange)
+            PinButton(project: project, lift: lift, wait: .swipe).tint(.orange)
         }
         .contextMenu {
-            Section { PinButton(project: project) }
+            Section { PinButton(project: project, lift: lift, wait: .menu) }
             Section { ProjectActions(project: project) }
         }
     }
@@ -190,15 +213,17 @@ struct ProjectLink: View {
 
 private struct PinToggle: View {
     let project: Project
+    let lift: Lift
     @Environment(Pocket.self) private var pocket
     @Environment(Stage.self) private var stage
     @Environment(\.editMode) private var mode
 
     var body: some View {
-        let isPinned = pocket.isPinned(project)
+        // The pin goes ahead of a row that waits for a swipe or a menu before it moves.
+        let isPinned = pocket.isPinned(project) != lift.isWaiting
         Button {
             stage.tick()
-            withAnimation { if isPinned { pocket.unpin(project) } else { pocket.pin(project) } }
+            lift.carry { pocket.setPinned(project, !isPinned) }
         } label: {
             Image(systemName: isPinned ? "pin.fill" : "pin").font(.subheadline)
                 .foregroundStyle(isPinned ? AnyShapeStyle(.tint) : AnyShapeStyle(.tertiary))
@@ -213,16 +238,25 @@ private struct PinToggle: View {
 
 struct PinButton: View {
     let project: Project
+    // The row it moves, where it stands in one, and what that row has to wait for.
+    var lift: Lift?
+    var wait = Lift.Wait.nothing
     @Environment(Pocket.self) private var pocket
     @Environment(Stage.self) private var stage
+    @State private var own = Lift()
 
     var body: some View {
         let isPinned = pocket.isPinned(project)
         Button(isPinned ? "Unpin" : "Pin", systemImage: isPinned ? "pin.slash" : "pin") {
             stage.tick()
-            withAnimation { if isPinned { pocket.unpin(project) } else { pocket.pin(project) } }
+            (lift ?? own).carry(after: wait) { pocket.setPinned(project, !isPinned) }
         }
     }
+}
+
+extension Pocket {
+    // What was asked for, however often it is asked.
+    func setPinned(_ project: Project, _ isPinned: Bool) { if isPinned { pin(project) } else { unpin(project) } }
 }
 
 struct ProjectActions: View {

@@ -168,8 +168,16 @@ final class ReaderController: UIViewController {
         var file: Data?
         var line: Int?
         var row: Row?
+        // What was said about all of it stands in no file.
+        var talk: String?
         // How far below the top edge it stands.
         var offset: CGFloat = 0
+        // How far into it the top edge stands instead, as a part of its height. A place that was kept is told like
+        // that, so it holds for a page that is laid out anew.
+        var part: CGFloat = 0
+
+        // Anywhere but the title.
+        var isSet: Bool { file != nil || talk != nil }
     }
 
     // What a height was measured for.
@@ -199,7 +207,7 @@ final class ReaderController: UIViewController {
     // Since when it is seen.
     private var beginning: Date?
     private let opened = Opened()
-    private let table = UITableView(frame: .zero, style: .grouped)
+    private let table = RowTable(frame: .zero, style: .grouped)
     // Where the page ends under the bar. Below there is none, and it goes on to the end of the screen.
     private let lid = Cover()
 
@@ -222,9 +230,17 @@ final class ReaderController: UIViewController {
     private var turning: Place?
     // Where a page that just opened begins, until it stands there with the bars in their place.
     private var arrival: Place?
+    // The page has come in, and the bars are where they stay.
+    private var hasArrived = false
+    // The place the page stands at while nothing moves it, with how far down and how long the page was then.
+    private var rest: (place: Place, y: CGFloat, length: CGFloat)?
     // Where the page is on its way to, and the file that is put away once it is there.
     private var goal: ((UITableView) -> CGFloat)?
     private var closing: Data?
+    // What the page is on its way to, which the bars tell from the start.
+    private var heading: ReaderModel.Spot?
+    // When a file was put away the last time.
+    private var finished: CFTimeInterval = 0
     private var stops: [(section: Int, row: Int?)] = []
     // The stop that was asked for, until the page is moved by hand, and the one a jump has yet to reach.
     private var chosen, landing: Int?
@@ -289,6 +305,7 @@ final class ReaderController: UIViewController {
             controller.measured = [:]
             controller.lay()
         }
+        table.onLayout = { [weak self] in self?.hold() }
         follow()
         followFolio()
         followTarget()
@@ -314,7 +331,7 @@ final class ReaderController: UIViewController {
         coordinator.animate(alongsideTransition: nil) { [weak self] _ in
             guard let self, let turning else { return }
             self.turning = nil
-            if turning.file != nil { stand(at: turning) }
+            if turning.isSet { stand(at: turning) }
         }
     }
 
@@ -332,14 +349,20 @@ final class ReaderController: UIViewController {
 
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
-        if let arrival, arrival.file != nil, let path = indexPath(of: arrival) { cell(at: path)?.flash() }
+        if let arrival, arrival.isSet, let path = indexPath(of: arrival) { cell(at: path)?.flash() }
         arrival = nil
+        hasArrived = true
         goToTarget(animated: false)
+    }
+
+    override func viewDidDisappear(_ animated: Bool) {
+        super.viewDidDisappear(animated)
+        hasArrived = false
     }
 
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
-        finder.end()
+        finder.end(along: transitionCoordinator)
         remember()
     }
 
@@ -424,8 +447,10 @@ final class ReaderController: UIViewController {
             return
         }
         let isFirst = self.folio == nil
-        let place = isFirst ? Place(file: review.focusPath.map { Data($0.utf8) }, line: review.focusLine) : place()
-        if isFirst { arrival = place }
+        let place = isFirst ? left() : place()
+        // What comes after the page has come in has nothing to wait for. Holding on to it would keep the place from
+        // being remembered until a finger moves the page.
+        if isFirst, !hasArrived { arrival = place }
         // What was there before the page opened is simply there, and what comes late fades in.
         let seen = view.window == nil ? nil : seen()
         let known = Dictionary(sections.map { ($0.leaf.id, $0.leaf) }, uniquingKeysWith: { first, _ in first })
@@ -494,7 +519,7 @@ final class ReaderController: UIViewController {
             findStops()
             table.reloadData()
             table.layoutIfNeeded()
-            if place.file != nil { stand(at: place) }
+            if place.isSet { stand(at: place) }
         }
         if let seen { settle(from: seen, change) } else { change() }
     }
@@ -625,22 +650,46 @@ final class ReaderController: UIViewController {
 
     private func place() -> Place {
         guard folio != nil, top > 1 else { return Place() }
-        guard let path = table.indexPathForRow(at: CGPoint(x: 1, y: top + 1)),
-            let section = sections[safe: path.section - 1]
-        else {
-            // The title of a file is no row, and neither is what stands between two of them.
-            guard let index = sections.indices.last(where: { table.rect(forSection: $0 + 1).minY <= top + 1 }) else {
-                return Place()
-            }
-            return Place(file: sections[index].leaf.id, offset: table.rect(forSection: index + 1).minY - top)
+        let path = table.indexPathForRow(at: CGPoint(x: 1, y: top + 1))
+        if let path, let section = sections[safe: path.section - 1] {
+            let row = section.rows[path.row]
+            return Place(
+                file: section.leaf.id, line: section.leaf.number(row), row: row,
+                offset: table.rectForRow(at: path).minY - top)
         }
-        let row = section.rows[path.row]
-        return Place(
-            file: section.leaf.id, line: section.leaf.number(row), row: row,
-            offset: table.rectForRow(at: path).minY - top)
+        if let talkSection, let talks = folio?.talks, table.rect(forSection: talkSection).minY <= top + 1 {
+            // Its title is no row, and what comes after the last one is held by that.
+            let row = path.map { $0.section == talkSection ? $0.row : talks.count - 1 } ?? 0
+            let y = table.rectForRow(at: IndexPath(row: row, section: talkSection)).minY
+            return Place(talk: talks[row].id, offset: y - top)
+        }
+        // The title of a file is no row, and neither is what stands between two of them.
+        guard let index = sections.indices.last(where: { table.rect(forSection: $0 + 1).minY <= top + 1 }) else {
+            return Place()
+        }
+        return Place(file: sections[index].leaf.id, offset: table.rect(forSection: index + 1).minY - top)
+    }
+
+    // Where the page was left the last time.
+    private func left() -> Place {
+        let part = CGFloat(review.focusPart ?? 0)
+        if let talk = review.focusTalk { return Place(talk: talk, part: part) }
+        return Place(file: review.focusPath.map { Data($0.utf8) }, line: review.focusLine, part: part)
+    }
+
+    // What a place stands on: its row, or the title of its section where it has none.
+    private func ground(of place: Place) -> CGRect? {
+        // One that is gone leaves the page where its section begins.
+        let section = place.talk == nil ? sections.firstIndex { $0.leaf.id == place.file }.map { $0 + 1 } : talkSection
+        guard let section else { return nil }
+        return indexPath(of: place).map { table.rectForRow(at: $0) } ?? table.rectForHeader(inSection: section)
     }
 
     private func indexPath(of place: Place) -> IndexPath? {
+        if let talk = place.talk {
+            guard let talkSection, let row = folio?.talks.firstIndex(where: { $0.id == talk }) else { return nil }
+            return IndexPath(row: row, section: talkSection)
+        }
         guard let file = place.file, let index = sections.firstIndex(where: { $0.leaf.id == file }) else { return nil }
         let section = sections[index]
         if let row = place.row, let found = section.rows.firstIndex(of: row),
@@ -658,10 +707,10 @@ final class ReaderController: UIViewController {
     }
 
     private func stand(at place: Place) {
-        guard let file = place.file, let index = sections.firstIndex(where: { $0.leaf.id == file }) else { return }
-        let found = indexPath(of: place)
-        move(animated: false) { table in
-            (found.map { table.rectForRow(at: $0) } ?? table.rect(forSection: index + 1)).minY - place.offset
+        guard ground(of: place) != nil else { return }
+        move(animated: false) { [unowned self] _ in
+            guard let ground = ground(of: place) else { return 0 }
+            return ground.minY - place.offset + place.part * ground.height
         }
     }
 
@@ -683,6 +732,7 @@ final class ReaderController: UIViewController {
             table.setContentOffset(CGPoint(x: 0, y: end()), animated: false)
             table.layoutIfNeeded()
         }
+        heading = nil
         report()
         remember()
         land()
@@ -690,7 +740,7 @@ final class ReaderController: UIViewController {
 
     private func report() {
         lid.hasEdge = top > 0.5
-        let spot = spot()
+        let spot = heading ?? spot()
         if model.spot != spot { model.spot = spot }
         let stop = chosen ?? stopAtTop()
         if model.stop != stop { model.stop = stop }
@@ -708,10 +758,24 @@ final class ReaderController: UIViewController {
     }
 
     private func remember() {
+        let place = arrival ?? place()
+        rest = (place, table.contentOffset.y, table.contentSize.height)
         guard folio != nil, arrival == nil else { return }
-        let place = place()
+        let height = ground(of: place)?.height ?? 0
         // No file has an empty name, so a review that was left at its title opens there again.
-        review.remember(file: place.file.map { String(decoding: $0, as: UTF8.self) } ?? "", line: place.line)
+        review.remember(
+            file: place.file.map { String(decoding: $0, as: UTF8.self) } ?? "", line: place.line, talk: place.talk,
+            part: height > 0 ? Double(-place.offset / height) : nil)
+    }
+
+    // A row that was never in view has a guessed height until something asks for the real one, as reading the page out
+    // does for every row at once. All that stands below it moves then, and the page goes along with what is read.
+    private func hold() {
+        guard let rest, table.contentOffset.y == rest.y, table.contentSize.height != rest.length, goal == nil,
+            turning == nil, pinch == nil, !table.isTracking, !table.isDecelerating
+        else { return }
+        self.rest?.length = table.contentSize.height
+        if rest.place.isSet { stand(at: rest.place) }
     }
 
     // MARK: Moving around
@@ -720,6 +784,7 @@ final class ReaderController: UIViewController {
         // Names that look the same can be two files, which their bytes tell apart.
         guard let index = sections.firstIndex(where: { $0.leaf.id == Data(path.utf8) }) else { return }
         if !viewed.contains(sections[index].leaf.id) { unfold(index) }
+        leaveStop()
         move(animated: true) { $0.rect(forSection: index + 1).minY }
     }
 
@@ -760,6 +825,9 @@ final class ReaderController: UIViewController {
         (chosen, landing) = (stop, stop)
         move(animated: animated) { [weak self] _ in self?.y(stop) ?? 0 }
     }
+
+    // The page goes somewhere else by itself, so the stop that was asked for is no longer where it is.
+    private func leaveStop() { (chosen, landing) = (nil, nil) }
 
     // Several short ones can share the end of the page, where a jump no longer moves it.
     private func land() {
@@ -900,6 +968,7 @@ final class ReaderController: UIViewController {
             folds[sections[index].leaf.id] = (sections[index].leaf.file.sha, isFolded)
         }
         let isAtTop = top < 1
+        leaveStop()
         lay(at: isAtTop ? Place() : Place(file: file), from: seen)
         report()
     }
@@ -921,14 +990,18 @@ final class ReaderController: UIViewController {
         reload(at: place, from: seen)
     }
 
-    // What was read is put away, and the next file that is left comes to the top.
+    // What was read is put away, and the next file that is left comes to the top. A second tap while the page is still on
+    // its way there was meant for the same file, and not for the one that nobody has seen yet.
     func finish() {
+        guard heading == nil, closing == nil, CACurrentMediaTime() - finished > 0.45 else { return }
         guard let index = model.current, let leaf = sections[safe: index]?.leaf else { return start() }
         model.closings += 1
         if viewed.contains(leaf.id) {
             note(index, isViewed: false)
             return toggleOpen(index)
         }
+        finished = CACurrentMediaTime()
+        leaveStop()
         note(index, isViewed: true)
         let next = sections.indices[(index + 1)...].first { !viewed.contains(sections[$0].leaf.id) }
         let target = next.map { $0 + 1 } ?? sections.count + 1
@@ -936,6 +1009,7 @@ final class ReaderController: UIViewController {
         if distance < table.bounds.height, !UIAccessibility.isReduceMotionEnabled {
             // It is in sight, so the page only goes on to it, and what was read folds once it is gone.
             closing = leaf.id
+            head(for: target)
             move(animated: true) { $0.rect(forSection: target).minY }
             if goal == nil { close() }
             return
@@ -955,7 +1029,20 @@ final class ReaderController: UIViewController {
     private func start() {
         guard let next = model.rest else { return }
         model.closings += 1
+        finished = CACurrentMediaTime()
+        leaveStop()
+        head(for: next + 1)
         move(animated: true) { $0.rect(forSection: next + 1).minY }
+    }
+
+    // The bars name the place the page sets out for, and not every one it passes.
+    private func head(for section: Int) {
+        switch area(section) {
+        case .file(let index): heading = .file(index)
+        case .talks: heading = .talks
+        case .preface, .end: heading = nil
+        }
+        report()
     }
 
     private func toggleOpen(_ index: Int) {
@@ -1273,6 +1360,7 @@ extension ReaderController: Findable {
         guard let find = finds[safe: index] else { return }
         found = index
         unfold(find.section)
+        leaveStop()
         guard let row = sections[find.section].leaf.row(ofInk: find.line) else { return }
         let path = IndexPath(row: row, section: find.section + 1)
         move(animated: true) { $0.rectForRow(at: path).minY - $0.bounds.height * 0.2 }
@@ -1339,6 +1427,8 @@ extension ReaderController: UITableViewDataSource, UITableViewDelegate {
         }
         let cell = dequeue("hosted", path)
         (cell as? RailCell)?.hasRail = false
+        let key = key(path)
+        (cell as? RailCell)?.onFit = { [weak self] in self?.measured[key] = $0 }
         cell.backgroundColor = Theme.surface
         switch area(path.section) {
         case .preface:
@@ -1461,7 +1551,7 @@ extension ReaderController: UITableViewDataSource, UITableViewDelegate {
         }
     }
 
-    // A guess from the length of the text, for a row that was never on screen.
+    // A guess from the length of the text, for a row that was never measured.
     private func estimate(_ path: IndexPath) -> CGFloat {
         let talk: Talk?
         switch area(path.section) {
@@ -1481,16 +1571,11 @@ extension ReaderController: UITableViewDataSource, UITableViewDelegate {
         if talk?.isResolved == true { return 50 }
         let line = UIFont.preferredFont(forTextStyle: .subheadline).lineHeight + 3
         let columns = max((view.bounds.width - 40) / (line * 0.37), 10)
-        return (talk?.comments ?? []).reduce(10) { sum, comment in
+        let height = (talk?.comments ?? []).reduce(10) { sum, comment in
             sum + 46 + (CGFloat(min(comment.body.utf8.count, 1600)) / columns).rounded(.up) * line
         }
-    }
-
-    func tableView(_ tableView: UITableView, didEndDisplaying cell: UITableViewCell, forRowAt path: IndexPath) {
-        guard cell is RailCell, !(cell is InkCell), path.section < numberOfSections(in: tableView),
-            path.row < self.tableView(tableView, numberOfRowsInSection: path.section)
-        else { return }
-        measured[key(path)] = cell.bounds.height
+        // Whole points, or every row below would stand between two pixels.
+        return height.rounded()
     }
 
     // No height at all would leave it to the table, which has one of its own.
@@ -1606,11 +1691,17 @@ extension ReaderController: UITableViewDataSource, UITableViewDelegate {
 
     func scrollViewDidEndDecelerating(_ scrollView: UIScrollView) { settle() }
     func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
-        (goal, chosen, landing, arrival) = (nil, nil, nil, nil)
+        (goal, chosen, landing, arrival, heading) = (nil, nil, nil, nil, nil)
     }
     func scrollViewDidEndScrollingAnimation(_ scrollView: UIScrollView) {
-        if let goal { move(animated: false, to: goal) }
+        // One that the page did not ask for itself, like a scroll by VoiceOver, ends somewhere else.
+        if let goal { move(animated: false, to: goal) } else { leaveStop() }
+        heading = nil
         settle()
+    }
+    func scrollViewShouldScrollToTop(_ scrollView: UIScrollView) -> Bool {
+        (goal, chosen, landing, arrival, heading) = (nil, nil, nil, nil, nil)
+        return true
     }
     func scrollViewDidScrollToTop(_ scrollView: UIScrollView) { settle() }
 

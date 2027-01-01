@@ -37,9 +37,18 @@ final class Cover: UIView {
 
 // A page of code that follows its width and the size of the text.
 class CodeController: UITableViewController {
+    // A point of the page that stays where it is while the lines around it are set anew: the row it is in, how far
+    // into that row, and how far below the top edge.
+    struct Hold {
+        var row: Int
+        let part, level: CGFloat
+    }
+
     private let cover = Cover()
     private(set) var setting = Setting(size: 12, width: 0, digits: 1)
     private var pinch: CGFloat = 0
+    // How far below the top edge two fingers came down. What stands between them stays there.
+    private var grip: CGFloat?
 
     init() { super.init(style: .plain) }
 
@@ -95,13 +104,39 @@ class CodeController: UITableViewController {
         lay()
     }
 
+    var top: CGFloat { tableView.contentOffset.y + tableView.adjustedContentInset.top }
+
+    // What a new layout holds on to: the line under the fingers, or else the one at the top edge. The table also
+    // counts the rows under the bar as visible, so the first of those is not where the page is.
+    func hold() -> Hold? {
+        guard top > 0.5 || grip != nil else { return nil }
+        let level = grip ?? 0
+        guard let path = tableView.indexPathForRow(at: CGPoint(x: 1, y: top + level + 0.5)) else { return nil }
+        let row = tableView.rectForRow(at: path)
+        return Hold(row: path.row, part: min(max((top + level - row.minY) / max(row.height, 1), 0), 1), level: level)
+    }
+
+    func stand(at hold: Hold) {
+        guard hold.row < tableView.numberOfRows(inSection: 0) else { return }
+        let inset = tableView.adjustedContentInset
+        let limit = max(tableView.contentSize.height + inset.bottom - tableView.bounds.height, -inset.top)
+        let row = tableView.rectForRow(at: IndexPath(row: hold.row, section: 0))
+        let y = row.minY + hold.part * row.height - hold.level - inset.top
+        tableView.contentOffset.y = min(max(y, -inset.top), limit)
+    }
+
     @objc private func pinched(_ gesture: UIPinchGestureRecognizer) {
-        if gesture.state == .began { pinch = CodeSize.current }
-        guard gesture.state == .changed else { return }
-        let size = CodeSize.fitted(pinch * gesture.scale)
-        guard size != CodeSize.current else { return }
-        CodeSize.set(size)
-        update()
+        switch gesture.state {
+        case .began:
+            pinch = CodeSize.current
+            grip = gesture.location(in: tableView).y - top
+        case .changed:
+            let size = CodeSize.fitted(pinch * gesture.scale)
+            guard size != CodeSize.current else { return }
+            CodeSize.set(size)
+            update()
+        default: grip = nil
+        }
     }
 }
 
@@ -133,15 +168,16 @@ private final class LineController: CodeController {
         preparation = Task { [weak self, ink, setting] in
             let (text, rows) = await Self.rows(of: ink, in: setting)
             guard !Task.isCancelled, let self else { return }
-            let first = tableView.indexPathsForVisibleRows?.first.map { self.rows[$0.row].lowerBound }
+            // The rows are others now, so the place is kept by the character that one of them began with.
+            var held = hold()
+            let first = held.flatMap { self.rows[safe: $0.row]?.lowerBound }
             (self.text, self.rows) = (text, rows)
             tableView.rowHeight = setting.leading
             tableView.reloadData()
             tableView.layoutIfNeeded()
-            guard let first, first > ink.indent, let row = rows.firstIndex(where: { $0.contains(first) }) else {
-                return
-            }
-            tableView.scrollToRow(at: IndexPath(row: row, section: 0), at: .top, animated: false)
+            guard let first, let row = rows.firstIndex(where: { $0.contains(first) }) else { return }
+            held?.row = row
+            if let held { stand(at: held) }
         }
     }
 
@@ -166,7 +202,8 @@ private final class LineController: CodeController {
     override func tableView(
         _ tableView: UITableView, contextMenuConfigurationForRowAt path: IndexPath, point: CGPoint
     ) -> UIContextMenuConfiguration? {
-        let start = rows[path.row].lowerBound
+        let row = rows[path.row]
+        let start = row.lowerBound
         let part = max(start - Passage.line / 2, 0)..<min(start + Passage.line / 2, text.count)
         return UIContextMenuConfiguration(
             identifier: path as NSIndexPath,
@@ -175,7 +212,10 @@ private final class LineController: CodeController {
                     [
                         Act("Select Text", "selection.pin.in.out") {
                             guard let self else { return }
-                            self.select(String(decoding: self.text[part], as: UTF16.self))
+                            let length = min(row.count, part.upperBound - start)
+                            self.select(
+                                String(decoding: self.text[part], as: UTF16.self),
+                                NSRange(location: start - part.lowerBound, length: length))
                         }
                     ]
                 ])
@@ -183,20 +223,25 @@ private final class LineController: CodeController {
     }
 }
 
-// A passage as plain text, for copying a part of it.
+// A passage as plain text, for copying a part of it. It opens at the line that was pressed, which is selected, so the
+// handles only have to be pulled from there.
 private final class SelectionController: UIViewController, UITextViewDelegate {
     private let text: String
+    private let focus: NSRange
     private let cover = Cover()
+    // Every line is set before the page is shown, so it is known exactly where one of them stands.
+    private let page = UITextView(usingTextLayoutManager: false)
+    private var hasOpened = false
 
-    init(_ text: String) {
-        self.text = text
+    init(_ text: String, _ focus: NSRange) {
+        (self.text, self.focus) = (text, focus)
         super.init(nibName: nil, bundle: nil)
     }
 
     required init?(coder: NSCoder) { fatalError() }
 
     override func loadView() {
-        let page = UITextView()
+        page.layoutManager.allowsNonContiguousLayout = false
         page.isEditable = false
         page.font = .monospacedSystemFont(ofSize: CodeSize.current, weight: .regular)
         page.textColor = Theme.text
@@ -216,6 +261,23 @@ private final class SelectionController: UIViewController, UITextViewDelegate {
         title = "Select Text"
         navigationItem.leftBarButtonItem = closeButton
     }
+
+    override func viewIsAppearing(_ animated: Bool) {
+        super.viewIsAppearing(animated)
+        guard !hasOpened, NSMaxRange(focus) <= (text as NSString).length else { return }
+        hasOpened = true
+        page.layoutIfNeeded()
+        let glyphs = page.layoutManager.glyphRange(forCharacterRange: focus, actualCharacterRange: nil)
+        let line = page.layoutManager.boundingRect(forGlyphRange: glyphs, in: page.textContainer)
+        // Two lines above it tell where it stands.
+        let lead = (page.font?.lineHeight ?? 0) * 2
+        let inset = page.adjustedContentInset
+        let limit = max(page.contentSize.height + inset.bottom - page.bounds.height, -inset.top)
+        let y = line.minY + page.textContainerInset.top - lead - inset.top
+        page.contentOffset.y = min(max(y, -inset.top), limit)
+        page.selectedRange = focus
+        page.becomeFirstResponder()
+    }
 }
 
 // The lines that are selected together. A text view sets a line as a whole, so it only gets lines of a limited length.
@@ -223,8 +285,9 @@ enum Passage {
     static let line = 20_000
     private static let size = 200_000
 
-    static func around(_ index: Int, in count: Int, line: (Int) -> String?) -> String {
-        guard let middle = line(index) else { return "" }
+    // With where the line in the middle stands, as the text view counts.
+    static func around(_ index: Int, in count: Int, line: (Int) -> String?) -> (text: String, focus: NSRange) {
+        guard let middle = line(index) else { return ("", NSRange()) }
         func reach(_ indices: some Sequence<Int>) -> [String] {
             var lines: [String] = []
             var room = size
@@ -235,20 +298,26 @@ enum Passage {
             }
             return lines
         }
-        return (reach((0..<index).reversed()).reversed() + [middle] + reach(index + 1..<count)).joined(separator: "\n")
+        let before = reach((0..<index).reversed())
+        let text = (before.reversed() + [middle] + reach(index + 1..<count)).joined(separator: "\n")
+        let start = before.reduce(0) { $0 + $1.utf16.count + 1 }
+        return (text, NSRange(location: start, length: middle.utf16.count))
     }
 }
 
 extension UIViewController {
     // What a line offers wherever it stands.
-    func acts(on ink: Ink, passage: @escaping () -> String) -> [Act] {
+    func acts(on ink: Ink, passage: @escaping () -> (text: String, focus: NSRange)) -> [Act] {
         var acts = [Act.copy("Copy Line", ink.source)]
         if ink.cut != nil {
             acts.append(Act("Read Whole Line", "text.alignleft") { [weak self] in self?.read(ink) })
         }
         if ink.source.utf8.count <= Passage.line {
             acts.append(
-                Act("Select Text", "selection.pin.in.out") { [weak self] in self?.select(passage()) })
+                Act("Select Text", "selection.pin.in.out") { [weak self] in
+                    let passage = passage()
+                    self?.select(passage.text, passage.focus)
+                })
         }
         return acts
     }
@@ -270,7 +339,7 @@ extension UIViewController {
 
     func read(_ ink: Ink) { show(LineController(ink), at: .large) }
 
-    fileprivate func select(_ text: String) { show(SelectionController(text), at: .medium) }
+    fileprivate func select(_ text: String, _ focus: NSRange) { show(SelectionController(text, focus), at: .medium) }
 
     private func show(_ page: UIViewController, at detent: UISheetPresentationController.Detent.Identifier) {
         let sheet = UINavigationController(rootViewController: page)

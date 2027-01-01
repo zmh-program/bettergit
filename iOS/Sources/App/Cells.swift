@@ -71,10 +71,22 @@ final class Plate: UIView {
     }
 }
 
+// Says when its rows have been laid out, which the table also does when nothing on the page asked for it.
+final class RowTable: UITableView {
+    var onLayout: (() -> Void)?
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        onLayout?()
+    }
+}
+
 // A row that can have a bar beside it, for the lines that are talked about.
 class RailCell: UITableViewCell {
     // How what it shows is cut out of the page.
     var shape: (gap: CGSize, radius: CGFloat) { (CGSize(width: 8, height: 5), 16) }
+    // Tells the height it takes, which the table also asks of a row that is not in view.
+    var onFit: ((CGFloat) -> Void)?
     private let rail = UIView()
 
     override init(style: UITableViewCell.CellStyle, reuseIdentifier: String?) {
@@ -103,6 +115,16 @@ class RailCell: UITableViewCell {
         super.layoutSubviews()
         rail.frame = CGRect(x: safeAreaInsets.left, y: 0, width: 3, height: bounds.height)
         bringSubviewToFront(rail)
+    }
+
+    override func systemLayoutSizeFitting(
+        _ targetSize: CGSize, withHorizontalFittingPriority horizontal: UILayoutPriority,
+        verticalFittingPriority vertical: UILayoutPriority
+    ) -> CGSize {
+        let size = super.systemLayoutSizeFitting(
+            targetSize, withHorizontalFittingPriority: horizontal, verticalFittingPriority: vertical)
+        onFit?(size.height)
+        return size
     }
 
     private var past: UIView?
