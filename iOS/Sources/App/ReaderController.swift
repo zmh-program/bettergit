@@ -129,11 +129,14 @@ final class ReaderController: UIViewController {
     private struct Section {
         var leaf: Leaf
         var rows: [Row] = []
+        // The line that each row stands for, which tells a place that is kept.
+        var numbers: [Int?] = []
         var breaks: [[Int]] = []
         var heights: [CGFloat] = []
 
         @MainActor mutating func set(in setting: Setting) {
             rows = leaf.rows()
+            numbers = leaf.numbers(of: rows)
             breaks = []
             heights = []
             breaks.reserveCapacity(rows.count)
@@ -168,6 +171,8 @@ final class ReaderController: UIViewController {
         var file: Data?
         var line: Int?
         var row: Row?
+        // Which of the rows that stand for that line it is, for a place that was kept.
+        var step: Int?
         // What was said about all of it stands in no file.
         var talk: String?
         // How far below the top edge it stands.
@@ -305,7 +310,7 @@ final class ReaderController: UIViewController {
             controller.measured = [:]
             controller.lay()
         }
-        table.onLayout = { [weak self] in self?.hold() }
+        table.onLayout = { [weak self] in self?.hold(from: $0) }
         follow()
         followFolio()
         followTarget()
@@ -652,9 +657,8 @@ final class ReaderController: UIViewController {
         guard folio != nil, top > 1 else { return Place() }
         let path = table.indexPathForRow(at: CGPoint(x: 1, y: top + 1))
         if let path, let section = sections[safe: path.section - 1] {
-            let row = section.rows[path.row]
             return Place(
-                file: section.leaf.id, line: section.leaf.number(row), row: row,
+                file: section.leaf.id, line: section.numbers[path.row], row: section.rows[path.row],
                 offset: table.rectForRow(at: path).minY - top)
         }
         if let talkSection, let talks = folio?.talks, table.rect(forSection: talkSection).minY <= top + 1 {
@@ -674,7 +678,8 @@ final class ReaderController: UIViewController {
     private func left() -> Place {
         let part = CGFloat(review.focusPart ?? 0)
         if let talk = review.focusTalk { return Place(talk: talk, part: part) }
-        return Place(file: review.focusPath.map { Data($0.utf8) }, line: review.focusLine, part: part)
+        return Place(
+            file: review.focusPath.map { Data($0.utf8) }, line: review.focusLine, step: review.focusStep, part: part)
     }
 
     // What a place stands on: its row, or the title of its section where it has none.
@@ -693,11 +698,15 @@ final class ReaderController: UIViewController {
         guard let file = place.file, let index = sections.firstIndex(where: { $0.leaf.id == file }) else { return nil }
         let section = sections[index]
         if let row = place.row, let found = section.rows.firstIndex(of: row),
-            place.line == nil || section.leaf.number(row) == place.line
+            place.line == nil || section.numbers[found] == place.line
         {
             return IndexPath(row: found, section: index + 1)
         }
         guard let line = place.line else { return nil }
+        // A line that was taken out has the number of the one that follows it, and so has what is said about a line.
+        if let step = place.step, let found = Pocket.Position.row(of: line, step: step, in: section.numbers) {
+            return IndexPath(row: found, section: index + 1)
+        }
         // The exact line, or else the one that follows it.
         let isGone = section.leaf.file.status == .removed
         func number(_ row: Row) -> Int? { section.leaf.ink(row).flatMap { isGone ? $0.old : $0.new } }
@@ -763,18 +772,22 @@ final class ReaderController: UIViewController {
         guard folio != nil, arrival == nil else { return }
         let height = ground(of: place)?.height ?? 0
         // No file has an empty name, so a review that was left at its title opens there again.
+        let step = indexPath(of: place).flatMap { path in
+            sections[safe: path.section - 1].flatMap { Pocket.Position.step(of: path.row, in: $0.numbers) }
+        }
         review.remember(
-            file: place.file.map { String(decoding: $0, as: UTF8.self) } ?? "", line: place.line, talk: place.talk,
-            part: height > 0 ? Double(-place.offset / height) : nil)
+            file: place.file.map { String(decoding: $0, as: UTF8.self) } ?? "", line: place.line, step: step,
+            talk: place.talk, part: height > 0 ? Double(-place.offset / height) : nil)
     }
 
     // A row that was never in view has a guessed height until something asks for the real one, as reading the page out
-    // does for every row at once. All that stands below it moves then, and the page goes along with what is read.
-    private func hold() {
-        guard let rest, table.contentOffset.y == rest.y, table.contentSize.height != rest.length, goal == nil,
-            turning == nil, pinch == nil, !table.isTracking, !table.isDecelerating
+    // does for every row at once. All that stands below it moves then, and the table makes up for a part of that at
+    // most. The page goes along with what is read, as long as nothing else has moved it since.
+    private func hold(from before: CGFloat) {
+        guard let rest, before == rest.y, goal == nil, turning == nil, pinch == nil, !table.isTracking,
+            !table.isDecelerating, table.contentOffset.y != before || table.contentSize.height != rest.length
         else { return }
-        self.rest?.length = table.contentSize.height
+        self.rest = (rest.place, table.contentOffset.y, table.contentSize.height)
         if rest.place.isSet { stand(at: rest.place) }
     }
 
@@ -1175,9 +1188,8 @@ final class ReaderController: UIViewController {
             let point = gesture.location(in: table)
             var place = place()
             if let path = table.indexPathForRow(at: point), let section = sections[safe: path.section - 1] {
-                let row = section.rows[path.row]
                 place = Place(
-                    file: section.leaf.id, line: section.leaf.number(row), row: row,
+                    file: section.leaf.id, line: section.numbers[path.row], row: section.rows[path.row],
                     offset: table.rectForRow(at: path).minY - top)
             }
             pinch = (CodeSize.current, place)

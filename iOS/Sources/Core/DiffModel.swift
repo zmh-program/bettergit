@@ -146,12 +146,13 @@ final class DiffModel: Readable {
 
     var focusPath: String? { left?.file }
     var focusLine: Int? { left?.line }
+    var focusStep: Int? { left?.step }
     var focusTalk: String? { left?.talk }
     var focusPart: Double? { left?.part }
 
-    func remember(file: String, line: Int?, talk: String?, part: Double?) {
+    func remember(file: String, line: Int?, step: Int?, talk: String?, part: Double?) {
         guard !loader.hasEnded else { return }
-        pocket.remember(source.key, revision: source.key, file: file, line: line, talk: talk, part: part)
+        pocket.remember(source.key, revision: source.key, file: file, line: line, step: step, talk: talk, part: part)
     }
 
     func isNew(_ comment: ReviewComment) -> Bool { false }

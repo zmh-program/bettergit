@@ -11,6 +11,7 @@ protocol Readable: AnyObject, Observable {
     // Where it was left, as it is known right now. A page that opens a second time starts where the first one ended.
     var focusPath: String? { get }
     var focusLine: Int? { get }
+    var focusStep: Int? { get }
     var focusTalk: String? { get }
     var focusPart: Double? { get }
     // Gets ready what is saved, while a finger still rests on what leads here.
@@ -22,14 +23,14 @@ protocol Readable: AnyObject, Observable {
     func resume(now: Date)
     func refresh() async
     func source(_ file: ChangedFile) async throws -> SourceFile
-    func remember(file: String, line: Int?, talk: String?, part: Double?)
+    func remember(file: String, line: Int?, step: Int?, talk: String?, part: Double?)
     func isNew(_ comment: ReviewComment) -> Bool
     func isViewed(_ file: ChangedFile) -> Bool
     func setViewed(_ file: ChangedFile, _ isViewed: Bool)
 }
 
 extension Readable {
-    func remember(file: String, line: Int?) { remember(file: file, line: line, talk: nil, part: nil) }
+    func remember(file: String, line: Int?) { remember(file: file, line: line, step: nil, talk: nil, part: nil) }
 }
 
 // One pull request as one reader has it open.
@@ -136,6 +137,7 @@ final class ReviewModel: Readable {
 
     var focusPath: String? { left?.file }
     var focusLine: Int? { left?.line }
+    var focusStep: Int? { left?.step }
     var focusTalk: String? { left?.talk }
     var focusPart: Double? { left?.part }
 
@@ -189,8 +191,8 @@ final class ReviewModel: Readable {
         return result
     }
 
-    func remember(file: String, line: Int?, talk: String?, part: Double?) {
+    func remember(file: String, line: Int?, step: Int?, talk: String?, part: Double?) {
         guard let pull = review?.pull, !loader.hasEnded else { return }
-        pocket.remember(id.id, revision: pull.revision, file: file, line: line, talk: talk, part: part)
+        pocket.remember(id.id, revision: pull.revision, file: file, line: line, step: step, talk: talk, part: part)
     }
 }

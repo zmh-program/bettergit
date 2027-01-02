@@ -41,7 +41,7 @@ private let first = PullID(project: repo, number: 1)
             let pocket = phone.launch()
             let reader = ReviewModel(first, in: pocket)
             try await reader.settle()
-            reader.remember(file: "", line: nil, talk: "first", part: 0.4)
+            reader.remember(file: "", line: nil, step: nil, talk: "first", part: 0.4)
             let again = ReviewModel(first, in: pocket)
             #expect(again.focusTalk == nil)
             try await again.settle()
@@ -50,6 +50,59 @@ private let first = PullID(project: repo, number: 1)
             again.remember(file: "App.swift", line: 2)
             #expect(reader.focusTalk == nil && reader.focusPart == nil && reader.focusLine == 2)
         }
+    }
+
+    @Test func aLineThatWasTakenOutIsKeptApartFromTheOneAfterIt() async throws {
+        try await exercise { phone in
+            let pocket = phone.launch()
+            let reader = ReviewModel(first, in: pocket)
+            try await reader.settle()
+            reader.remember(file: "App.swift", line: 3, step: 1, talk: nil, part: 0.5)
+            let again = ReviewModel(first, in: pocket)
+            try await again.settle()
+            #expect(again.focusLine == 3 && again.focusStep == 1 && again.focusPart == 0.5)
+            // One that is told without a step is the line itself.
+            again.remember(file: "App.swift", line: 3)
+            #expect(reader.focusLine == 3 && reader.focusStep == nil)
+        }
+    }
+
+    @Test func rowsThatStandForOneLineAreToldApartByTheirStep() {
+        // Two lines that were taken out before line 3, the line itself, what is said about it, and a note without a number.
+        let numbers: [Int?] = [1, 2, 3, 3, 3, 3, nil, 4]
+        for row in numbers.indices {
+            let step = Pocket.Position.step(of: row, in: numbers)
+            guard let line = numbers[row] else {
+                #expect(step == nil)
+                continue
+            }
+            #expect(step.flatMap { Pocket.Position.row(of: line, step: $0, in: numbers) } == row)
+        }
+        #expect(Pocket.Position.step(of: 3, in: numbers) == 1)
+        // Rows that are gone since leave the last one for the line, and a line that is gone leaves none.
+        #expect(Pocket.Position.row(of: 3, step: 9, in: numbers) == 5)
+        #expect(Pocket.Position.row(of: 7, step: 0, in: numbers) == nil)
+        #expect(Pocket.Position.step(of: 8, in: numbers) == nil)
+    }
+
+    @Test(.timeLimit(.minutes(1))) func linesThatWereTakenOutHaveTheNumberOfTheNextOneThatStays() {
+        // Two lines go before the new line 2 comes, one stays as it was, and what goes at the end has no line after it.
+        let lines: [(old: Int?, new: Int?)] = [
+            (1, 1), (2, nil), (3, nil), (nil, 2), (nil, 3), (4, 4), (5, nil), (6, nil),
+        ]
+        #expect(Pocket.Position.numbers(of: lines) == [1, 2, 2, 2, 3, 4, 5, 6])
+        #expect(Pocket.Position.numbers(of: []) == [])
+        // The same as looking ahead from every line, which is what one pass stands in for.
+        let ahead = lines.indices.map { index in lines[index...].lazy.compactMap(\.new).first ?? lines[index].old }
+        #expect(Pocket.Position.numbers(of: lines) == ahead)
+        // A long file that is gone, and one where everything was taken out before a single line. Looking ahead from
+        // every line of either would not end within the time this has.
+        let gone = (1...400_000).map { (old: Int?.some($0), new: Int?.none) }
+        #expect(Pocket.Position.numbers(of: gone).last == 400_000)
+        let numbers = Pocket.Position.numbers(of: gone + [(old: nil, new: 1)])
+        #expect(numbers.first == 1 && numbers.count == 400_001)
+        #expect(Pocket.Position.step(of: 400_000, in: numbers) == 400_000)
+        #expect(Pocket.Position.row(of: 1, step: 399_999, in: numbers) == 399_999)
     }
 
     @Test func aReaderThatWasLeftTakesNoLateResponse() async throws {

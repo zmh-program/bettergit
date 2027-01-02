@@ -387,11 +387,44 @@ final class Pocket {
         let revision: String
         let file: String
         let line: Int?
+        // Which of the rows that stand for that line it is, counted from the first.
+        var step: Int?
         // What was said about all of it has no file. It is known by its first comment.
         var talk: String?
         // How far into that line, comment or title the page stood, as a part of its height.
         var part: Double?
         let saved: Date
+
+        // The line of the new file that each line of a change stands for or comes before: its own, or else that of the
+        // next line that has one. Lines that were taken out at the end keep the number they had. It goes over them once
+        // from the end. Looking ahead from every line would go through a long run of lines that were taken out again
+        // for each of them.
+        static func numbers(of lines: [(old: Int?, new: Int?)]) -> [Int?] {
+            var numbers = lines.map(\.old)
+            var next: Int?
+            for index in lines.indices.reversed() {
+                next = lines[index].new ?? next
+                if let next { numbers[index] = next }
+            }
+            return numbers
+        }
+
+        // Several rows can stand for one line of the new file: the lines that were taken out before it, the line itself
+        // and what is said about it. The numbers of all rows in their order tell which of them a row is.
+        static func step(of row: Int, in numbers: [Int?]) -> Int? {
+            guard numbers.indices.contains(row), let number = numbers[row] else { return nil }
+            return numbers[..<row].count { $0 == number }
+        }
+
+        // The row that a line and a step stand for. Where the rows have changed since, it is the last one for that line.
+        static func row(of line: Int, step: Int, in numbers: [Int?]) -> Int? {
+            var (left, last) = (step, Int?.none)
+            for row in numbers.indices where numbers[row] == line {
+                if left == 0 { return row }
+                (left, last) = (left - 1, row)
+            }
+            return last
+        }
     }
 
     private var positions: [String: Position] {
@@ -404,10 +437,12 @@ final class Pocket {
     func position(in id: String) -> Position? { positions[id] }
 
     func remember(
-        _ id: String, revision: String, file: String, line: Int?, talk: String? = nil, part: Double? = nil
+        _ id: String, revision: String, file: String, line: Int?, step: Int? = nil, talk: String? = nil,
+        part: Double? = nil
     ) {
         var saved = positions
-        saved[id] = Position(revision: revision, file: file, line: line, talk: talk, part: part, saved: Date())
+        saved[id] = Position(
+            revision: revision, file: file, line: line, step: step, talk: talk, part: part, saved: Date())
         if saved.count > 100, let oldest = saved.min(by: { $0.value.saved < $1.value.saved }) {
             saved.removeValue(forKey: oldest.key)
         }

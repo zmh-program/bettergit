@@ -315,6 +315,29 @@ struct Leaf: Sendable, Identifiable {
         }
     }
 
+    // The numbers of all rows at once, each as it is told above. Asked for one by one, every line of a run that was
+    // taken out would look through the rest of that run.
+    func numbers(of rows: [Row]) -> [Int?] {
+        let lines = Pocket.Position.numbers(of: inks.map { (old: $0.old, new: $0.new) })
+        // Where the lines of the old file stand, for what is said about one of them.
+        var olds: [Int: Int]?
+        return rows.map { row in
+            switch row {
+            case .line(let index): return lines[index]
+            case .talk(let index):
+                let first = talks[index].comments[0]
+                guard first.isLeft else { return first.line }
+                guard let line = first.line else { return nil }
+                if olds == nil {
+                    let places = inks.indices.compactMap { index in inks[index].old.map { ($0, index) } }
+                    olds = Dictionary(places, uniquingKeysWith: { first, _ in first })
+                }
+                return olds?[line].flatMap { lines[$0] }
+            case .source, .gap, .note, .picture: return number(row)
+            }
+        }
+    }
+
     // The numbers of a file as it was before are those of the new one, less what the change added up to there.
     func sourced(_ lines: [String]) -> [Ink] {
         let shifts = gaps.map { ($0.first, $0.shift) }

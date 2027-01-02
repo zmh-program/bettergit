@@ -71,13 +71,15 @@ final class Plate: UIView {
     }
 }
 
-// Says when its rows have been laid out, which the table also does when nothing on the page asked for it.
+// Says when its rows have been laid out, which the table also does when nothing on the page asked for it, and how far
+// down the page was before. The table can move the page itself while it does that.
 final class RowTable: UITableView {
-    var onLayout: (() -> Void)?
+    var onLayout: ((CGFloat) -> Void)?
 
     override func layoutSubviews() {
+        let before = contentOffset.y
         super.layoutSubviews()
-        onLayout?()
+        onLayout?(before)
     }
 }
 
