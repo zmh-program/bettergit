@@ -128,6 +128,12 @@ The agent can read the diff and surrounding code, prioritize files, link notes, 
 
 </details>
 
+## Start with the source files
+
+![6. Code First. The source folder opens in front of folded tests, yarn.lock and node_modules.](.github/assets/code-first.png)
+
+Open a mixed PR on Mac and the source comes first. Better Git automatically folds tests, lockfiles and generated code, including tracked files in `node_modules/`. Click any file header to read the full diff.
+
 ## Install
 
 Clone the repository once for either app.
