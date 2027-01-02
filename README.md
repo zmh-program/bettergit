@@ -1,61 +1,82 @@
 ![Better Git on macOS with projects, pull requests, a code diff and a file outline](.github/assets/banner.png)
 
-**Better Git** is a Mac app for reading code changes. It folds away the lines that only look different, so you read the ones that changed something.
+**Better Git** is a native GitHub reader for macOS and iPhone. Go straight to the diff and read each review comment beside the lines it discusses.
 
-It works from the Git repositories you already have. Open any pull request without checking out a branch or touching your working tree. Better Git only reads. You comment, approve and merge on GitHub, and a right-click opens a file, worktree or project in your editor.
+[Build for macOS](#macos) · [Build for iPhone](#iphone)
 
-## Read only what changed
+![1. macOS and iPhone. A TypeScript signature change on Mac and a review comment beneath the code on iPhone](.github/assets/macos-iphone.png)
 
-![1. Smart Reading. Four line-wrapping changes fold into one row above lines 385–388 of index.ts](.github/assets/smart-reading.png)
+**On iPhone**, open a PR from your inbox or paste its GitHub link into search. Tap the comment button to jump to the next open thread. Pinch to resize the code. Tap the checkmark to mark the file as viewed and jump to the next unread file.
 
-A formatter can bury a small edit in red and green. **Smart Reading** folds lines that hold the same code in a new layout into one row, and the toolbar counts what is left to read. In the file above, 46 of 70 changed lines fold. In a Prettier commit with 3,488 changed lines of production code, 1,241 fold and 25 files need no reading at all.
+**On macOS**, read a PR from local Git without switching branches. In the example above, the exported function `getMemoryDateKey` now takes an object. Which callers still pass a string? **Semantic Diff** lists the places to check.
 
-| Kind | By default |
-| --- | --- |
-| **Formatting** | New spacing folds. New line breaks fold in TypeScript, JavaScript and JSON. |
-| **Imports** | Names reordered inside a TypeScript or JavaScript import fold. Reordered imports stay open. |
-| **Blank lines** | Three or more added or removed in a row fold. |
-| **Moved code** | Both places stay open, each with a link to the other. |
+<details>
+<summary>Find a change and read offline on iPhone</summary>
 
-When in doubt, it leaves the code open. Lines with JSX tags, lines that moved under a new `if`, and lines with a review comment or an Agent note all stay in view. Search and copy still include everything that is folded.
+Enter `owner/repository#123` in search to open a PR. Use **Outline** to jump to a file, comment or commit. Hold the comment button and choose **All Comments** to browse the discussion.
 
-Click a row or press **I** to open it, and press **D** for the exact diff. The glasses in the toolbar set each kind to Off, Safe or All. Formatting is compared in Swift, TypeScript, JavaScript, Java, Kotlin, Go and JSON. All of this happens on your Mac, without Agent.
+Better Git saves the diffs and comments you open on this iPhone. When you’re signed in, **Download Inbox for Offline** can preload up to ten unread PRs as the inbox updates.
+
+</details>
+
+<details>
+<summary>Read a dependency update or migration on macOS</summary>
+
+Open `pnpm-lock.yaml` to see which packages changed version. In a SQL migration, dropped columns and type changes come first. Press **M** to switch between the summary and the source.
+
+</details>
 
 ## Read one feature across repositories
 
 ![2. Across Repos. A pull request from alice-ios and one from alice-monorepo on one page](.github/assets/across-repos.png)
 
-The inbox lists the open pull requests of all your projects. ⌘-click the ones that belong together, such as an app and its API, and read them as one page. Each PR is a chapter with its own description. They share one file list and one count of lines to read, and **⇧J** and **⇧K** move between them.
+When a feature spans an app and its API, **⌘-click** both PRs in the Mac inbox. Each keeps its own description. You get one file list and one count of lines to read. Move between PRs with **⇧J** and **⇧K**.
 
-This also works for commits, branches and worktrees within a project.
+Open a single PR and press **R** to mark it **Reviewed** on your Mac. After the next push, choose **Since Your Review** to see what changed. Marking a PR never approves it on GitHub.
+
+<details>
+<summary>More ways to read on Mac</summary>
+
+- Step through a PR’s commits with **{** and **}** or combine adjacent commits into one diff.
+- Read several commits, branches or worktrees from one project together. Right-click a file, worktree or project to open it in your editor.
+- Swipe between two versions of an image. Read PDFs, Word and Markdown files with their changes marked.
+- Press **⌘K** to open a project, PR or file, or paste a commit SHA.
+
+</details>
 
 ## Let Agent explain the rest
 
 ![3. Agent. A note below six lines of code explains what they do, and bells mark the files that matter](.github/assets/agent.png)
 
-Open a PR or commit and press **G**. [Agent](#agent-setup) suggests which files to read first and explains the tricky parts right in the diff. Notes appear as Agent reads. Better Git checks each quote against the changed lines before showing it.
+On macOS, press **G** on a PR or commit. [Agent](#agent-setup) suggests where to start and explains tricky passages in the diff. Better Git checks each quote against the changed lines before showing a note.
 
-Press **A** or **⇧A** to move between notes. Agent can also link related changes across files. If one file starts a task and another cancels it, press **L** to follow the link between them and **L** again to return.
+If one file starts a task and another cancels it, press **L** to follow a link between them and **L** again to return. **A** and **⇧A** move between notes.
+
+<details>
+<summary>Explain a selection or translate a discussion</summary>
 
 For a closer look, select a passage or open a file on its own and press **⌥⌘E** (up to 32 KB). In a diff with nothing selected, Agent explains the current file’s changes, using an excerpt for a long diff. You can also read translations of PR descriptions and comments alongside the originals.
 
-## See what worktrees and changes are made of
+</details>
+
+## See where the space goes
 
 ![4. Worktrees and Stats. Disk space of 29 worktrees by category, and a change counted by production code, tests, migrations, docs and lockfiles](.github/assets/worktrees-stats.png)
 
-**Worktrees** shows the uncommitted changes in each one and the disk space it takes, split into dependencies, build output, bundles, caches and everything else. Open one to read its uncommitted changes or its commits since the base branch.
+Find the worktree taking up space and see how much belongs to dependencies, builds, bundles and caches. Open it to read uncommitted edits or compare its commits with the base branch.
 
-**Production** counts a change without tests, migrations, generated files, lockfiles and docs. Check any of them to add it back, or press **X** to hide the files that are not counted.
+**Production** counts additions and deletions without tests, migrations, generated files, lockfiles or docs. Add any category back, or press **X** to hide excluded files.
 
 ## Open a better reader
 
 ![5. Open a better reader. A Dock with the icons of Codex, Claude Code, Antigravity and Better Git, which is the largest](.github/assets/open-a-better-reader.png)
 
-Better Git reads files, commits and diffs directly from the repositories on your Mac. It can show up to 50,000 lines and 2 MB on one page. When a PR needs commits you don't have, Better Git fetches them into a separate cache.
+Ask **Codex**, **Claude Code** or **Antigravity** to open a GitHub link in Better Git. The `bgit` command opens the PR, commit or file from your Mac’s repositories. Text previews show up to 50,000 lines or 2 MiB per file.
 
-Ask Codex, Claude Code or Antigravity to open a GitHub link and the PR, commit or file appears in Better Git. To make Better Git the default reader for those requests, add one rule.
+<details>
+<summary>Make Better Git the default reader for agent requests</summary>
 
-1. [Install](#install) the `bgit` command.
+1. [Install](#macos) the `bgit` command.
 2. Add the rule to the file your tool reads in every project. Create the file if you don't have it.
 
    ```md
@@ -70,9 +91,12 @@ Ask Codex, Claude Code or Antigravity to open a GitHub link and the PR, commit o
 
 3. Start a new session and ask the tool to open a link, such as `https://github.com/owner/repo/pull/42`. Depending on your settings, it may ask before it runs `bgit`.
 
-The link can point to the repository you are working in or to any project you have added to Better Git. Links you click yourself, and other pages such as issues, still open in your browser.
+The link can point to your current repository or any project you have added to Better Git. Links you click yourself, and other pages such as issues, still open in your browser.
 
-The same commands work in a terminal.
+</details>
+
+<details>
+<summary>Open from the terminal</summary>
 
 ```sh
 bgit 'https://github.com/owner/repo/pull/42'  # a PR, commit or file link
@@ -84,6 +108,8 @@ bgit file README.md --ref main                # a file at any revision
 ```
 
 `bgit -C /path/to/repo pr 42` opens a PR from another repository.
+
+</details>
 
 <details>
 <summary>Let an external agent leave notes in the diff</summary>
@@ -102,19 +128,20 @@ The agent can read the diff and surrounding code, prioritize files, link notes, 
 
 </details>
 
-## Also in the app
-
-- Step through the commits of a PR with **{** and **}**, or combine adjacent ones into one diff.
-- Swipe between two versions of an image. Read PDFs, Word and Markdown files with their changes marked.
-- Press **⌘K** to open any project, PR or file, or paste a commit SHA.
-
 ## Install
 
-You need macOS 15 or later, Git and a Swift 6.2 toolchain.
+Clone the repository once for either app.
 
 ```sh
 git clone https://github.com/zmh-program/bettergit.git
 cd bettergit
+```
+
+### macOS
+
+You need macOS 15 or later, Git and a Swift 6.2 toolchain. From the [cloned repository](#install), run the build script.
+
+```sh
 ./build.sh --install-cli
 open "./Better Git.app"
 ```
@@ -123,9 +150,21 @@ Drag a repository into the sidebar to add it. Pull requests need a GitHub remote
 
 `--install-cli` links `bettergit` and `bgit` into `~/.local/bin`. Make sure that directory is on your `PATH`. Leave out the flag to build only the app.
 
+### iPhone
+
+Use Xcode with the iOS 26 SDK or later. From the [cloned repository](#install), open the included project.
+
+```sh
+open 'iOS/Better Git.xcodeproj'
+```
+
+Select the **Better Git** scheme and run it on an iPhone or simulator with iOS 26 or later. For a physical device, select your team under **Signing & Capabilities** and choose a unique bundle identifier.
+
+Choose **Continue Without an Account** to read public repositories. For private repositories, sign in with a read-only personal access token or choose **Use Your Own GitHub App**.
+
 ### Agent setup
 
-Agent is optional. Open **Settings** with **⌘,** and choose **DeepSeek**, **Codex** or **Claude Code**. Better Git remembers the model, reasoning effort and instructions for each one. All three share the same output language. Choose **Original** to keep the source language and turn off translation.
+Agent is optional. On macOS, open **Settings** with **⌘,** and choose **DeepSeek**, **Codex** or **Claude Code**. Better Git remembers the model, reasoning effort and instructions for each one. All three share the same output language. Choose **Original** to keep the source language and turn off translation.
 
 For **Codex** or **Claude Code**, install the corresponding CLI and sign in from your terminal. Leave the model blank to use the CLI default. Codex also reads your global `~/.codex/AGENTS.md`.
 
@@ -160,28 +199,33 @@ The last command uses the default DeepSeek Flash settings. To prepare guides in 
 
 Better Git saves completed reviews and each external MCP update on your Mac. You can revisit cached notes offline for 90 days after the last update. If the PR’s base or head changes, Better Git keeps the old notes off the new diff.
 
-## Keys
+<details>
+<summary>Mac keyboard shortcuts</summary>
 
 | Key | Action | Key | Action |
 | --- | --- | --- | --- |
-| **D** | Smart Reading or exact diff | **I** | Open or fold the next group |
 | **J** **K** | Next or previous file | **⇧J** **⇧K** | Next or previous chapter |
 | **N** **P** | Next or previous change | **C** **⇧C** | Next or previous comment |
 | **]** **[** | Next or previous list item | **}** **{** | Next or previous commit |
 | **V** | Mark viewed and continue | **E** | Combined or each commit |
-| **S** | Side by side | **M** | Rendered or source |
+| **S** | Side by side | **M** | Switch between preview and source |
 | **X** | Hide files not counted | **F** | Focus on code |
 | **G** | Start or stop a guide | **T** | Changes or conversation |
 | **A** **⇧A** | Next or previous Agent note | **L** | Jump between linked notes |
 | **⌥⌘E** | Explain selection or file | **⌥⌘T** | Show or hide description translation |
 | **/** | Find in changes | **O** | Open on GitHub |
 | **⌘K** | Go to anything | **⌥⌘C** | Copy with path and lines |
+| **R** | Mark as Reviewed | **?** | Show keyboard shortcuts |
 
-Press **?** in the app to see them all.
+</details>
 
-## What leaves your Mac
+## What leaves your device
 
-History, files and diffs are read from local Git, with hooks and filters turned off. Discussions and PR details come from GitHub through `gh`. Commits you don't have yet go into a separate cache, and PRs you have opened stay readable offline.
+**On macOS**, Better Git reads history, files and diffs from local Git with hooks and filters turned off. PR details and discussions come from GitHub through `gh`. Missing commits go into a separate cache.
+
+**On iPhone**, Better Git requests code and discussions directly from GitHub. The app stores your token in Keychain. Each device manages its own reading history and cache. Older cached content may be removed to make room.
+
+Better Git is read-only on GitHub. Open GitHub to comment, approve or merge.
 
 When you ask [Agent](#agent-setup) for a guide, explanation or translation, the selected provider receives your instructions and the relevant text and code. This can use your CLI account quota or API credits. Automatic guides send PR details and code excerpts to DeepSeek and use API credits. External MCP clients use their own provider and permissions. Check that you can share the code before enabling a review.
 
